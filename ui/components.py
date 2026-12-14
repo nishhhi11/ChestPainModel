@@ -12,7 +12,7 @@ TIER_COLORS = {
 }
 
 
-def render_topbar_html(model_name, model_ready, model_error):
+def render_topbar_html(model_name, model_ready, model_error, leak_free=True):
     if model_ready:
         status_pill = (
             f'<span class="mt-pill"><span class="mt-dot" style="background:#3a9d8f;"></span>'
@@ -25,6 +25,12 @@ def render_topbar_html(model_name, model_ready, model_error):
             f'{lbl}</span>'
         )
 
+    proto_badge = (
+        '<span class="mt-pill">Leak-Free Prototype</span>'
+        if leak_free
+        else '<span class="mt-pill" style="color:#9a3412;border-color:rgba(214,69,69,0.28);">Legacy Checkpoint (Finding Inputs)</span>'
+    )
+
     return f"""
     <div class="mt-topbar">
         <div class="mt-brand">
@@ -36,7 +42,7 @@ def render_topbar_html(model_name, model_ready, model_error):
         </div>
         <div class="mt-status-group">
             {status_pill}
-            <span class="mt-pill">Academic Prototype</span>
+            {proto_badge}
             <span class="mt-avatar" title="Clinician Reviewer">DR</span>
         </div>
     </div>
@@ -133,8 +139,16 @@ def render_tier_header_html(urgency):
     """
 
 
-def render_hero_metric_html(urgency, leaf_purity, n_samples, insight_line):
+def render_hero_metric_html(
+    urgency,
+    confidence,
+    n_samples,
+    insight_line,
+    confidence_label="Leaf Purity",
+    sample_note=None,
+):
     tc = TIER_COLORS.get(urgency, TIER_COLORS["Non-urgent"])
+    note_text = sample_note if sample_note is not None else f"n = {n_samples} training cases"
     return f"""
     <div class="glass-card" style="border-left:4px solid {tc['hex']};">
         <div class="hero-metric-row">
@@ -150,11 +164,11 @@ def render_hero_metric_html(urgency, leaf_purity, n_samples, insight_line):
                 </div>
             </div>
             <div style="text-align:right;">
-                <div class="section-label" style="margin-bottom:2px;">Leaf Purity</div>
+                <div class="section-label" style="margin-bottom:2px;">{confidence_label}</div>
                 <div style="font-size:1.35rem;font-weight:700;color:#0f2547;font-variant-numeric:tabular-nums;">
-                    {leaf_purity * 100:.1f}%
+                    {confidence * 100:.1f}%
                 </div>
-                <div style="font-size:0.75rem;color:#475569;">n = {n_samples} training cases</div>
+                <div style="font-size:0.75rem;color:#475569;">{note_text}</div>
             </div>
         </div>
         <div style="font-size:0.86rem;color:#334155;margin-top:12px;padding-top:10px;border-top:1px solid rgba(15,37,71,0.07);">
@@ -194,19 +208,51 @@ def render_factor_tile_html(item, max_abs):
     """
 
 
-def render_uncertainty_card_html(leaf_purity, n_samples):
+def render_uncertainty_card_html(
+    confidence,
+    n_samples,
+    is_tree=True,
+    quality_warnings=None,
+    stability_score=None,
+):
     # Conservative calibrated display so we never show a bare "100% confidence"
-    conservative_low = max(int(round(leaf_purity * 100)) - (12 if n_samples < 50 else 6), 35)
-    conservative_high = min(int(round(leaf_purity * 100)) - 1, 96) if leaf_purity >= 0.99 else int(round(leaf_purity * 100))
+    conservative_low = max(int(round(confidence * 100)) - (12 if n_samples < 50 else 6), 35)
+    conservative_high = min(int(round(confidence * 100)) - 1, 96) if confidence >= 0.99 else int(round(confidence * 100))
 
-    if leaf_purity >= 0.85 and n_samples >= 30:
+    if quality_warnings:
+        conf_label = "Input Quality Flagged — Human Review Required"
+    elif confidence >= 0.85 and (not is_tree or n_samples >= 30):
         conf_label = "Moderate-to-High Reliability"
-    elif leaf_purity >= 0.65:
+    elif confidence >= 0.65:
         conf_label = "Moderate Uncertainty"
     else:
         conf_label = "Low Confidence — Second Read Advised"
 
-    marker_pct = min(max(leaf_purity * 100, 6), 94)
+    metric_desc = (
+        f"Leaf purity {confidence * 100:.1f}% (n similar training cases = {n_samples})"
+        if is_tree
+        else f"Ensemble class probability {confidence * 100:.1f}% ({n_samples} trees)"
+    )
+    stability_line = (
+        f" · Explanation stability: {stability_score * 100:.0f}%"
+        if stability_score is not None
+        else ""
+    )
+    quality_html = ""
+    if quality_warnings:
+        joined = "; ".join(quality_warnings)
+        quality_html = (
+            f'<div style="font-size:0.79rem;color:#9a3412;margin-top:6px;">'
+            f'<b>Input Quality Warning:</b> {joined}</div>'
+        )
+
+    caveat_text = (
+        "Decision-tree leaf probabilities are uncalibrated and can be overconfident when a leaf has few samples or relies on proxy labels."
+        if is_tree
+        else "Random Forest probabilities reflect ensemble voting over proxy labels and are not calibrated clinical risk probabilities."
+    )
+
+    marker_pct = min(max(confidence * 100, 6), 94)
     return f"""
     <div class="glass-card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -214,7 +260,7 @@ def render_uncertainty_card_html(leaf_purity, n_samples):
             <span style="font-size:0.8rem;font-weight:700;color:#0f2547;">{conf_label}</span>
         </div>
         <div style="font-size:0.88rem;font-weight:600;color:#0f2547;margin-top:6px;">
-            Leaf purity {leaf_purity * 100:.1f}% (n similar training cases = {n_samples}) · Estimated range {conservative_low}%–{conservative_high}%
+            {metric_desc} · Estimated range {conservative_low}%–{conservative_high}%{stability_line}
         </div>
         <div class="scale-track" style="background:linear-gradient(90deg, #d64545 0%, #f0a33a 45%, #3a9d8f 100%);margin-top:10px;">
             <div class="scale-marker" style="left:{marker_pct:.1f}%;"></div>
@@ -224,8 +270,9 @@ def render_uncertainty_card_html(leaf_purity, n_samples):
             <span>Decision Boundary</span>
             <span>Higher Consistency</span>
         </div>
+        {quality_html}
         <div style="font-size:0.79rem;color:#475569;margin-top:8px;">
-            <b>Caveat:</b> Decision-tree leaf probabilities are uncalibrated and often overconfident when a leaf has few samples or relies on proxy labels.
+            <b>Caveat:</b> {caveat_text}
         </div>
     </div>
     """

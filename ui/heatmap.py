@@ -14,11 +14,18 @@ def image_to_base64(image):
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def build_attention_overlay(image, model, feature_names, input_values=None):
-    """Upsample 16x16 pixel importances, blur, and blend orange-red over the X-ray."""
+def build_attention_overlay(image, model, feature_names, input_values=None, local_pixel_scores=None):
+    """Upsample 16x16 pixel attributions or importances, blur, and blend orange-red over the X-ray."""
     grid = np.zeros((16, 16), dtype=np.float32)
 
-    if hasattr(model, "feature_importances_"):
+    if local_pixel_scores:
+        for name, score in local_pixel_scores.items():
+            if name.startswith("Pixel_"):
+                p_idx = int(name.split("_")[1])
+                if 0 <= p_idx < 256:
+                    grid[p_idx // 16, p_idx % 16] = max(grid[p_idx // 16, p_idx % 16], abs(float(score)))
+
+    if grid.max() == 0 and hasattr(model, "feature_importances_"):
         importances = np.asarray(model.feature_importances_, dtype=np.float32)
         for idx, name in enumerate(feature_names):
             if name.startswith("Pixel_") and idx < len(importances):
