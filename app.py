@@ -10,11 +10,9 @@ from PIL import Image
 
 from ui.components import (
     TIER_ORDER,
-    render_empty_hero_html,
     render_factor_tile_html,
     render_hero_metric_html,
     render_hero_xray_html,
-    render_icon_rail_html,
     render_mislead_card_html,
     render_tier_header_html,
     render_topbar_html,
@@ -25,7 +23,6 @@ from ui.styles import APP_CSS
 
 st.set_page_config(
     page_title="MediTriage | Explainable Chest X-ray Urgency Assistant",
-    page_icon="🩺",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -91,6 +88,186 @@ def load_saved_model(path):
     if missing:
         raise ValueError(f"Missing saved model fields: {', '.join(sorted(missing))}")
     return saved
+
+
+@st.cache_resource
+def build_illustrative_prototype_bundle():
+    """Build a deterministic leak-free DT + RF demo bundle over the 266 image/metadata features."""
+    try:
+        from sklearn.ensemble import RandomForestClassifier
+        from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+        from sklearn.tree import DecisionTreeClassifier
+    except Exception as exc:
+        return None, str(exc)
+
+    summary_names = [
+        "Image Mean Intensity",
+        "Image Contrast Std",
+        "Upper Lung Mean",
+        "Mid Lung Mean",
+        "Lower Lung Mean",
+        "Left-Right Asymmetry",
+        "Edge Gradient Density",
+    ]
+    feat_names = ["Patient Age", "Gender", "View Position"] + summary_names + [f"Pixel_{i}" for i in range(256)]
+    classes = list(TIER_ORDER)
+
+    def make_split(n_rows: int, seed: int):
+        rng = np.random.default_rng(seed)
+        X_rows, y_rows = [], []
+        ap_flags, genders, ages = [], [], []
+        for idx in range(n_rows):
+            cls_id = idx % 4
+            age = float(np.clip(rng.normal(38 + cls_id * 9, 14), 18, 92))
+            gender = 1.0 if rng.random() < 0.54 else 0.0
+            view = 0.0 if (cls_id >= 2 and rng.random() < 0.65) or rng.random() < 0.30 else 1.0
+
+            # Synthesize a 16x16 thoracic pattern reflecting tier-specific radiographic characteristics
+            yy, xx = np.mgrid[0:16, 0:16]
+            thorax = 0.34 + 0.14 * np.exp(-(((xx - 4.0) ** 2) / 9.0 + ((yy - 8.0) ** 2) / 28.0))
+            thorax += 0.14 * np.exp(-(((xx - 11.0) ** 2) / 9.0 + ((yy - 8.0) ** 2) / 28.0))
+            if cls_id == 1:  # Non-urgent: mild central enlargement
+                thorax += 0.14 * np.exp(-(((xx - 7.5) ** 2) / 7.0 + ((yy - 10.5) ** 2) / 7.0))
+            elif cls_id == 2:  # Urgent: unilateral lower-lung opacity
+                side_x = 11.0 if rng.random() < 0.5 else 4.0
+                thorax += 0.24 * np.exp(-(((xx - side_x) ** 2) / 8.0 + ((yy - 12.0) ** 2) / 8.0))
+            elif cls_id == 3:  # Critical: strong asymmetric contrast & sharp edges
+                side_x = 4.0 if rng.random() < 0.5 else 11.0
+                thorax += 0.34 * np.exp(-(((xx - side_x) ** 2) / 10.0 + ((yy - 7.5) ** 2) / 20.0))
+                thorax[:, int(side_x)] += 0.12
+
+            gray_16 = np.clip(thorax + rng.normal(0.0, 0.045, size=(16, 16)), 0.0, 1.0).astype(np.float32)
+            dx = np.abs(np.diff(gray_16, axis=1)).mean()
+            dy = np.abs(np.diff(gray_16, axis=0)).mean()
+            summary = np.array(
+                [
+                    float(np.mean(gray_16)),
+                    float(np.std(gray_16)),
+                    float(np.mean(gray_16[0:5, 2:14])),
+                    float(np.mean(gray_16[5:11, 2:14])),
+                    float(np.mean(gray_16[11:16, 2:14])),
+                    float(abs(np.mean(gray_16[:, :8]) - np.mean(gray_16[:, 8:]))),
+                    float(0.5 * (dx + dy)),
+                ],
+                dtype=np.float32,
+            )
+            row = np.concatenate([[age, gender, view], summary, gray_16.flatten()]).astype(np.float32)
+            X_rows.append(row)
+            y_rows.append(cls_id)
+            ap_flags.append("PA" if view == 1.0 else "AP")
+            genders.append("M" if gender == 1.0 else "F")
+            ages.append(age)
+        return np.vstack(X_rows), np.asarray(y_rows, dtype=np.int64), ap_flags, genders, ages
+
+    X_tr, y_tr, _, _, _ = make_split(360, seed=42)
+    X_te, y_te, te_views, te_genders, te_ages = make_split(120, seed=99)
+
+    dt = DecisionTreeClassifier(max_depth=6, min_samples_leaf=8, random_state=42, class_weight="balanced")
+    rf = RandomForestClassifier(n_estimators=50, max_depth=8, min_samples_leaf=5, random_state=42, class_weight="balanced")
+    dt.fit(X_tr, y_tr)
+    rf.fit(X_tr, y_tr)
+
+    def eval_metrics(clf, threshold=None):
+        probs = clf.predict_proba(X_te)
+        preds = np.argmax(probs, axis=1)
+        if threshold is not None:
+            p_high = probs[:, 2] + probs[:, 3]
+            esc = (p_high >= threshold) & (preds < 2)
+            preds = preds.copy()
+            preds[esc] = np.where(probs[esc, 3] >= probs[esc, 2], 3, 2)
+        recalls = recall_score(y_te, preds, labels=[0, 1, 2, 3], average=None, zero_division=0)
+        cm = confusion_matrix(y_te, preds, labels=[0, 1, 2, 3])
+        tot = cm.sum()
+        specs = []
+        for idx in range(4):
+            tp = cm[idx, idx]
+            fp = cm[:, idx].sum() - tp
+            fn = cm[idx, :].sum() - tp
+            tn = tot - tp - fp - fn
+            specs.append(float(tn / max(tn + fp, 1)))
+        y_oh = np.eye(4, dtype=np.float64)[y_te]
+        brier = float(np.mean(np.sum((probs - y_oh) ** 2, axis=1)))
+        p_high = probs[:, 2] + probs[:, 3]
+        y_high = (y_te >= 2).astype(int)
+        bins = np.linspace(0.0, 1.0, 9)
+        ece = 0.0
+        for bi in range(8):
+            mask = (p_high >= bins[bi]) & (p_high <= bins[bi + 1] if bi == 7 else p_high < bins[bi + 1])
+            if np.any(mask):
+                ece += (np.sum(mask) / len(y_high)) * abs(float(np.mean(y_high[mask])) - float(np.mean(p_high[mask])))
+        return {
+            "Macro-F1": float(f1_score(y_te, preds, labels=[0, 1, 2, 3], average="macro", zero_division=0)),
+            "Critical Recall": float(recalls[3]),
+            "Urgent Recall": float(recalls[2]),
+            "Macro Specificity": float(np.mean(specs)),
+            "Multiclass Brier": brier,
+            "High-Acuity ECE": float(ece),
+            "Accuracy (Secondary)": float(accuracy_score(y_te, preds)),
+        }
+
+    medians_tr = np.median(X_tr, axis=0).astype(np.float32)
+
+    def eval_exp_quality(clf):
+        stabs, faiths = [], []
+        for row_i in range(min(12, len(X_te))):
+            x_row = X_te[row_i: row_i + 1]
+            probs_row = aligned_model_probs(clf, x_row, classes)
+            tier_row = predict_tier_from_probs(probs_row, None)
+            factors_row, _, _, _ = explain_case(clf, x_row, feat_names, classes, tier_row, medians_tr)
+            stab = compute_local_stability(clf, x_row, feat_names, classes, tier_row, medians_tr, factors_row)
+            if stab is not None:
+                stabs.append(stab)
+            p_orig = probs_row.get("Urgent", 0.0) + probs_row.get("Critical", 0.0)
+            x_masked = x_row.copy()
+            for f_item in factors_row[:3]:
+                if f_item["raw_name"] in feat_names:
+                    fi = feat_names.index(f_item["raw_name"])
+                    x_masked[0, fi] = medians_tr[fi]
+            p_m = aligned_model_probs(clf, x_masked, classes)
+            faiths.append(abs(p_orig - (p_m.get("Urgent", 0.0) + p_m.get("Critical", 0.0))))
+        return {
+            "Consistency (Top-3 Jaccard)": 1.0,
+            "Stability (sigma=0.01 Jaccard)": round(float(np.mean(stabs)) if stabs else 1.0, 4),
+            "Faithfulness (Mean |ΔP_high|)": round(float(np.mean(faiths)) if faiths else 0.0, 4),
+        }
+
+    eval_summary = {
+        "is_illustrative_demo": True,
+        "urgent_threshold": 0.35,
+        "decision_tree_test": eval_metrics(dt),
+        "random_forest_test": eval_metrics(rf),
+        "random_forest_tuned_test": eval_metrics(rf, threshold=0.35),
+        "explanation_quality": {
+            "Decision Tree": eval_exp_quality(dt),
+            "Random Forest": eval_exp_quality(rf),
+        },
+        "subgroup_test": [
+            {
+                "Subgroup": f"View Position={v}",
+                "Model": "Random Forest (Demo)",
+                "n": sum(1 for tv in te_views if tv == v),
+                "Macro-F1": round(float(f1_score(
+                    y_te[[i for i, tv in enumerate(te_views) if tv == v]],
+                    rf.predict(X_te[[i for i, tv in enumerate(te_views) if tv == v]]),
+                    labels=[0, 1, 2, 3], average="macro", zero_division=0,
+                )), 4),
+            }
+            for v in ("PA", "AP")
+        ],
+    }
+
+    return {
+        "model": rf,
+        "dt_model": dt,
+        "rf_model": rf,
+        "feature_names": feat_names,
+        "feature_medians": medians_tr,
+        "urgency_classes": classes,
+        "urgency_mapping": dict(DEFAULT_URGENCY_MAPPING),
+        "leak_free": True,
+        "urgent_threshold": 0.35,
+        "eval_summary": eval_summary,
+    }, None
 
 
 def check_image_quality(image: Image.Image) -> list[str]:
@@ -322,6 +499,7 @@ def detect_misleading_conflicts(
     stability_score,
     disagreement_note,
     urgency_mapping,
+    eval_source_note=None,
 ):
     """Dynamically detect conflicts, leakage risks, or caveats showing how explanations can mislead."""
     conflicts = []
@@ -366,6 +544,9 @@ def detect_misleading_conflicts(
             "so predictions can ignore X-ray pixels when findings are left unchecked. Re-run <code>NIH_model.ipynb</code> to generate the leak-free model."
         )
 
+    if eval_source_note:
+        conflicts.append(eval_source_note)
+
     conflicts.append(
         "<b>16×16 pixel compression & proxy labels:</b> Downsampling loses fine lesions, and NIH ChestX-ray14 labels are rule-derived proxies rather than radiologist urgency grades."
     )
@@ -387,8 +568,7 @@ def audit_log_to_csv(entries):
 # Initialize session state
 for key, default in {
     "analysis_result": None,
-    "active_tab": "📊 Triage Dashboard",
-    "audience": "Clinician",
+    "active_tab": "Triage Dashboard",
     "show_overlay": True,
     "toast_dismissed": False,
     "audit_log": [],
@@ -407,584 +587,538 @@ if MODEL_PATH.exists():
     except Exception as error:
         model_error = str(error)
 
+saved_has_findings = False
+saved_is_leak_free = False
 if saved_data is not None:
-    feature_names = list(saved_data["feature_names"])
-    urgency_classes = list(saved_data["urgency_classes"])
-    urgency_mapping = dict(saved_data.get("urgency_mapping", DEFAULT_URGENCY_MAPPING))
-    feature_medians = np.asarray(saved_data["feature_medians"], dtype=np.float32) if "feature_medians" in saved_data else None
-    legacy_finding_features = [f for f in ALL_NIH_FINDINGS if f in feature_names]
-    is_leak_free = bool(saved_data.get("leak_free", len(legacy_finding_features) == 0)) and len(legacy_finding_features) == 0
-    default_threshold = float(saved_data.get("urgent_threshold", 0.35)) if is_leak_free else None
+    saved_feat_names = list(saved_data["feature_names"])
+    saved_legacy_findings = [f for f in ALL_NIH_FINDINGS if f in saved_feat_names]
+    saved_has_findings = len(saved_legacy_findings) > 0
+    saved_is_leak_free = bool(saved_data.get("leak_free", not saved_has_findings)) and not saved_has_findings
 
-    available_models = {}
-    if "dt_model" in saved_data:
-        available_models["Decision Tree (Inherently Interpretable)"] = saved_data["dt_model"]
-    if "rf_model" in saved_data:
-        available_models["Random Forest (Post-Hoc Local)"] = saved_data["rf_model"]
-    if not available_models:
+has_full_nih_bundle = (
+    saved_data is not None
+    and saved_is_leak_free
+    and "dt_model" in saved_data
+    and "rf_model" in saved_data
+)
+
+demo_bundle, demo_error = (None, None) if has_full_nih_bundle else build_illustrative_prototype_bundle()
+
+model_registry = {}
+if has_full_nih_bundle:
+    base_feats = list(saved_data["feature_names"])
+    base_medians = np.asarray(saved_data["feature_medians"], dtype=np.float32) if "feature_medians" in saved_data else None
+    base_classes = list(saved_data["urgency_classes"])
+    base_mapping = dict(saved_data.get("urgency_mapping", DEFAULT_URGENCY_MAPPING))
+    base_thresh = float(saved_data.get("urgent_threshold", 0.35))
+    base_eval = saved_data.get("eval_summary")
+    for lbl, m_key in [
+        ("Decision Tree (Inherently Interpretable)", "dt_model"),
+        ("Random Forest (Post-Hoc Local)", "rf_model"),
+    ]:
+        model_registry[lbl] = {
+            "model": saved_data[m_key],
+            "feature_names": base_feats,
+            "medians": base_medians,
+            "urgency_classes": base_classes,
+            "urgency_mapping": base_mapping,
+            "is_leak_free": True,
+            "default_threshold": base_thresh,
+            "eval_summary": base_eval,
+            "is_demo_fallback": False,
+        }
+else:
+    if demo_bundle is not None:
+        d_feats = list(demo_bundle["feature_names"])
+        d_medians = np.asarray(demo_bundle["feature_medians"], dtype=np.float32)
+        d_classes = list(demo_bundle["urgency_classes"])
+        d_mapping = dict(demo_bundle["urgency_mapping"])
+        d_thresh = float(demo_bundle["urgent_threshold"])
+        d_eval = demo_bundle["eval_summary"]
+        for lbl, m_key in [
+            ("Decision Tree (Inherently Interpretable · Demo)", "dt_model"),
+            ("Random Forest (Post-Hoc Local · Demo)", "rf_model"),
+        ]:
+            model_registry[lbl] = {
+                "model": demo_bundle[m_key],
+                "feature_names": d_feats,
+                "medians": d_medians,
+                "urgency_classes": d_classes,
+                "urgency_mapping": d_mapping,
+                "is_leak_free": True,
+                "default_threshold": d_thresh,
+                "eval_summary": d_eval,
+                "is_demo_fallback": True,
+            }
+    if saved_data is not None:
+        s_feats = list(saved_data["feature_names"])
+        s_medians = np.asarray(saved_data["feature_medians"], dtype=np.float32) if "feature_medians" in saved_data else None
+        s_classes = list(saved_data["urgency_classes"])
+        s_mapping = dict(saved_data.get("urgency_mapping", DEFAULT_URGENCY_MAPPING))
         base_m = saved_data["model"]
-        label = (
-            f"{type(base_m).__name__} ({'Inherently Interpretable' if hasattr(base_m, 'tree_') else 'Post-Hoc Local'})"
+        legacy_lbl = (
+            f"Legacy Checkpoint: {type(base_m).__name__} (Finding Inputs)"
+            if not saved_is_leak_free
+            else f"{type(base_m).__name__} (Saved Checkpoint)"
         )
-        available_models[label] = base_m
+        model_registry[legacy_lbl] = {
+            "model": base_m,
+            "feature_names": s_feats,
+            "medians": s_medians,
+            "urgency_classes": s_classes,
+            "urgency_mapping": s_mapping,
+            "is_leak_free": saved_is_leak_free,
+            "default_threshold": float(saved_data.get("urgent_threshold", 0.35)) if saved_is_leak_free else None,
+            "eval_summary": saved_data.get("eval_summary"),
+            "is_demo_fallback": False,
+        }
 
-    default_model_label = next(iter(available_models))
-    model_name = type(available_models[default_model_label]).__name__
+if model_registry:
+    default_entry = next(iter(model_registry.values()))
+    feature_names = default_entry["feature_names"]
+    urgency_classes = default_entry["urgency_classes"]
+    urgency_mapping = default_entry["urgency_mapping"]
+    is_leak_free = default_entry["is_leak_free"]
+    model_name = type(default_entry["model"]).__name__
 else:
     feature_names = []
     urgency_classes = TIER_ORDER
     urgency_mapping = DEFAULT_URGENCY_MAPPING
-    feature_medians = None
-    legacy_finding_features = []
     is_leak_free = False
-    default_threshold = None
-    available_models = {}
     model_name = "Unavailable"
 
 # Top Bar
-st.markdown(render_topbar_html(model_name, saved_data is not None, model_error, leak_free=is_leak_free), unsafe_allow_html=True)
+st.markdown(render_topbar_html(), unsafe_allow_html=True)
 
-if saved_data is not None and not is_leak_free:
-    st.warning(
-        "Legacy checkpoint loaded (`models/urgency_model.pkl` includes finding columns in `X`). "
-        "Run the updated `NIH_model.ipynb` on the NIH dataset to generate the leak-free Decision Tree + Random Forest bundle."
-    )
+# Left-Aligned Navigation Buttons
+nav_c1, nav_c2, _ = st.columns([1.2, 1.4, 3.0], gap="small")
+with nav_c1:
+    if st.button(
+        "Triage Dashboard",
+        key="nav_triage",
+        type="primary" if st.session_state.active_tab == "Triage Dashboard" else "secondary",
+        use_container_width=True,
+    ):
+        st.session_state.active_tab = "Triage Dashboard"
+        st.rerun()
+with nav_c2:
+    if st.button(
+        "Explainability & Report",
+        key="nav_report",
+        type="primary" if st.session_state.active_tab == "Explainability & Report" else "secondary",
+        use_container_width=True,
+    ):
+        st.session_state.active_tab = "Explainability & Report"
+        st.rerun()
 
-# Centered Pill Navigation
-active_tab = st.radio(
-    "Primary Navigation",
-    ["📊 Triage Dashboard", "📄 Explainability & Report", "🧬 Model & Dataset"],
-    horizontal=True,
-    label_visibility="collapsed",
-    key="active_tab",
-)
-tab_key = active_tab.split(" ", 1)[1]
+tab_key = st.session_state.active_tab
 
-rail_col, main_col = st.columns([0.055, 0.945], gap="medium")
+if tab_key == "Triage Dashboard":
+    left_col, right_col = st.columns([0.45, 0.55], gap="large")
 
-with rail_col:
-    st.markdown(render_icon_rail_html(tab_key), unsafe_allow_html=True)
+    with left_col:
+        current_img = st.session_state.uploaded_image
+        result = st.session_state.analysis_result
 
-with main_col:
-    if tab_key == "Triage Dashboard":
-        hero_col, right_col = st.columns([0.45, 0.55], gap="large")
+        uploaded_file = st.file_uploader(
+            "Upload Chest X-ray (PNG, JPG, JPEG)",
+            type=["png", "jpg", "jpeg"],
+        )
+        if uploaded_file is not None:
+            try:
+                img = Image.open(uploaded_file).convert("RGB")
+                if max(img.size) > 1600:
+                    img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                st.session_state.uploaded_image = img
+                st.session_state.quality_warnings = check_image_quality(img)
+                current_img = img
+            except Exception:
+                st.info("The uploaded file is not a valid image.")
 
-        with hero_col:
-            current_img = st.session_state.uploaded_image
-            result = st.session_state.analysis_result
+        model_options = list(model_registry.keys()) if model_registry else ["Unavailable"]
+        selected_model_label = st.selectbox(
+            "Model & Explanation Mode",
+            options=model_options,
+            disabled=not bool(model_registry),
+            key="selected_model_label",
+        )
+        active_entry = model_registry.get(selected_model_label)
+        active_is_leak_free = bool(active_entry["is_leak_free"]) if active_entry else False
+        active_feature_names = active_entry["feature_names"] if active_entry else []
+        active_medians = active_entry["medians"] if active_entry else None
+        active_classes = active_entry["urgency_classes"] if active_entry else TIER_ORDER
+        active_mapping = active_entry["urgency_mapping"] if active_entry else DEFAULT_URGENCY_MAPPING
+        active_default_thresh = active_entry["default_threshold"] if active_entry else None
 
-            if current_img is not None:
-                active_model_obj = available_models.get(result["model_label"], saved_data["model"]) if (result and saved_data) else (saved_data["model"] if saved_data else None)
-                local_pix = result.get("pixel_scores") if result else None
-                if active_model_obj is not None and st.session_state.show_overlay:
-                    display_img = build_attention_overlay(
-                        current_img,
-                        active_model_obj,
-                        feature_names,
-                        st.session_state.input_values,
-                        local_pixel_scores=local_pix,
-                    )
-                else:
-                    display_img = current_img
-
-                show_toast = result is not None and not st.session_state.toast_dismissed
-                toast_title = None
-                toast_body = None
-                if show_toast:
-                    conf = result["confidence"]
-                    if conf < 0.75 or result["conflicts_count"] > 1 or result["quality_warnings"]:
-                        toast_title = f"{result['conflicts_count']} insights & caveats"
-                        toast_body = "Uncertainty, conflict, or quality flag detected — second read recommended."
-                    else:
-                        toast_title = "1 new insight"
-                        toast_body = f"Triage tier {result['urgency']} ready for clinician verification."
-
-                st.markdown(
-                    render_hero_xray_html(display_img, toast_title, toast_body, show_toast),
-                    unsafe_allow_html=True,
-                )
-
-                ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([0.46, 0.32, 0.22], gap="small")
-                with ctrl_c1:
-                    st.toggle("Show attention overlay", key="show_overlay")
-                if show_toast:
-                    with ctrl_c2:
-                        if st.button("Request Second Read", key="toast_second_read", type="primary", use_container_width=True):
-                            st.session_state.audit_log.append({
-                                "timestamp": datetime.now().strftime("%H:%M:%S"),
-                                "case_id": result["case_id"],
-                                "model_variant": result["model_name"],
-                                "model_prediction": result["urgency"],
-                                "clinician_action": "Second Read",
-                                "final_tier": "Pending Review",
-                                "reason": "Requested from floating insight alert.",
-                            })
-                            result["decision"] = "Second Read Requested"
-                            st.session_state.toast_dismissed = True
-                            st.rerun()
-                    with ctrl_c3:
-                        if st.button("Dismiss", key="toast_dismiss", use_container_width=True):
-                            st.session_state.toast_dismissed = True
-                            st.rerun()
-            else:
-                st.markdown(render_empty_hero_html(), unsafe_allow_html=True)
-
-            with st.expander("Case Intake — Upload X-ray, Metadata & Model Options", expanded=(current_img is None)):
-                uploaded_file = st.file_uploader(
-                    "Upload Chest X-ray (PNG, JPG, JPEG)",
-                    type=["png", "jpg", "jpeg"],
-                )
-                if uploaded_file is not None:
-                    try:
-                        img = Image.open(uploaded_file).convert("RGB")
-                        if max(img.size) > 1600:
-                            img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-                        st.session_state.uploaded_image = img
-                        st.session_state.quality_warnings = check_image_quality(img)
-                    except Exception:
-                        st.error("The uploaded file is not a valid image.")
-
-                if st.session_state.quality_warnings:
-                    st.warning("Input Quality Flag: " + " ".join(st.session_state.quality_warnings))
-
-                m1, m2, m3 = st.columns(3, gap="small")
-                with m1:
-                    age = st.number_input("Age", min_value=1, max_value=120, value=45)
-                with m2:
-                    gender = st.selectbox("Gender", ["M", "F"], format_func=lambda v: "Male" if v == "M" else "Female")
-                with m3:
-                    view_position = st.selectbox("View", ["PA", "AP"])
-
-                findings_label = (
-                    "Clinical Context Findings (Conflict Audit Only — NOT Model Inputs)"
-                    if is_leak_free
-                    else "Supplied Radiological Findings (Legacy Model Inputs)"
-                )
-                selected_findings = st.multiselect(
-                    findings_label,
-                    options=ALL_NIH_FINDINGS if is_leak_free else legacy_finding_features,
-                    format_func=lambda v: v.replace("_", " "),
-                    help=(
-                        "Used solely to check whether the image-only prediction contradicts clinician observations."
-                        if is_leak_free
-                        else "Legacy model reads these flags directly as predictive features."
-                    ),
-                )
-
-                model_options = list(available_models.keys()) if available_models else ["Unavailable"]
-                selected_model_label = st.selectbox(
-                    "Model & Explanation Mode",
-                    options=model_options,
-                    disabled=not bool(available_models),
-                )
-
-                use_safety_thresh = st.checkbox(
-                    "Apply safety-tuned high-acuity escalation threshold",
-                    value=bool(default_threshold is not None),
-                    disabled=not is_leak_free,
-                    help="Escalates to Urgent/Critical if P(Urgent) + P(Critical) meets the validation-tuned threshold.",
-                )
-                active_threshold = None
-                if is_leak_free and use_safety_thresh:
-                    clamped_default = min(max(float(default_threshold or 0.35), 0.15), 0.70)
-                    active_threshold = st.slider(
-                        "Escalation Threshold P(Urgent + Critical)",
-                        min_value=0.15,
-                        max_value=0.70,
-                        value=clamped_default,
-                        step=0.05,
-                    )
-
-                if saved_data is None:
-                    st.warning("Predictions disabled until models/urgency_model.pkl is available.")
-
-                if st.button("Analyse Case", type="primary", use_container_width=True, disabled=saved_data is None):
-                    if st.session_state.uploaded_image is None:
-                        st.error("Please upload a valid chest X-ray image first.")
-                    else:
-                        try:
-                            active_model = available_models[selected_model_label]
-                            x_vec = build_input(
-                                st.session_state.uploaded_image,
-                                age,
-                                gender,
-                                view_position,
-                                selected_findings,
-                                feature_names,
-                                include_findings=not is_leak_free,
-                                medians=feature_medians,
-                            )
-                            expected = getattr(active_model, "n_features_in_", x_vec.shape[1])
-                            if x_vec.shape[1] != expected:
-                                raise ValueError(f"Model expects {expected} features, prepared {x_vec.shape[1]}.")
-
-                            probs = aligned_model_probs(active_model, x_vec, urgency_classes)
-                            urgency = predict_tier_from_probs(probs, active_threshold)
-                            confidence = probs.get(urgency, 0.5)
-                            is_tree = hasattr(active_model, "tree_") and hasattr(active_model, "decision_path")
-
-                            factors, path_steps, sample_stat, pixel_scores = explain_case(
-                                active_model, x_vec, feature_names, urgency_classes, urgency, feature_medians
-                            )
-                            stability_score = compute_local_stability(
-                                active_model, x_vec, feature_names, urgency_classes, urgency, feature_medians, factors
-                            )
-
-                            # Cross-check peer model if dual bundle is present
-                            disagreement_note = None
-                            peer_predictions = {}
-                            for m_lbl, m_obj in available_models.items():
-                                p_probs = aligned_model_probs(m_obj, x_vec, urgency_classes)
-                                peer_predictions[m_lbl] = predict_tier_from_probs(p_probs, active_threshold)
-                            unique_tiers = set(peer_predictions.values())
-                            if len(unique_tiers) > 1:
-                                summary_str = "; ".join(f"{k.split(' (')[0]} -> {v}" for k, v in peer_predictions.items())
-                                disagreement_note = f"Inherently interpretable vs. ensemble models disagree ({summary_str})."
-
-                            q_warnings = list(st.session_state.quality_warnings)
-                            conflicts = detect_misleading_conflicts(
-                                urgency=urgency,
-                                findings=selected_findings,
-                                factors=factors,
-                                confidence=confidence,
-                                n_samples=sample_stat,
-                                is_tree=is_tree,
-                                is_leak_free=is_leak_free,
-                                quality_warnings=q_warnings,
-                                stability_score=stability_score,
-                                disagreement_note=disagreement_note,
-                                urgency_mapping=urgency_mapping,
-                            )
-
-                            st.session_state.input_values = x_vec
-                            st.session_state.toast_dismissed = False
-                            st.session_state.analysis_result = {
-                                "case_id": f"CASE-{len(st.session_state.audit_log) + 1:03d}",
-                                "urgency": urgency,
-                                "probabilities": probs,
-                                "confidence": confidence,
-                                "n_samples": sample_stat,
-                                "is_tree": is_tree,
-                                "path_steps": path_steps,
-                                "age": age,
-                                "gender": gender,
-                                "view_position": view_position,
-                                "findings": list(selected_findings),
-                                "factors": factors,
-                                "pixel_scores": pixel_scores,
-                                "stability_score": stability_score,
-                                "quality_warnings": q_warnings,
-                                "disagreement_note": disagreement_note,
-                                "peer_predictions": peer_predictions,
-                                "conflicts": conflicts,
-                                "conflicts_count": len(conflicts),
-                                "model_label": selected_model_label,
-                                "model_name": type(active_model).__name__,
-                                "threshold_used": active_threshold,
-                                "decision": None,
-                            }
-                            st.rerun()
-                        except Exception as error:
-                            st.error("Prediction could not be generated.")
-                            st.exception(error)
-
-        with right_col:
-            result = st.session_state.analysis_result
-            if result is None:
-                st.markdown(render_tier_header_html("Normal"), unsafe_allow_html=True)
-                st.markdown(
-                    """
-                    <div class="glass-card">
-                        <div class="section-label">Explainable Diagnosis Assistant</div>
-                        <p style="font-size:0.9rem;color:#334155;margin:0 0 10px 0;">
-                            Upload a chest radiograph in the Case Intake panel and click <b>Analyse Case</b> to inspect:
-                        </p>
-                        <ul style="font-size:0.85rem;color:#475569;margin:0;padding-left:18px;line-height:1.6;">
-                            <li><b>Hero Urgency Card & Tier Bar:</b> Proxy urgency tier with leaf purity / ensemble confidence.</li>
-                            <li><b>Model Comparison:</b> Switch between Decision Tree (rule path) and Random Forest (post-hoc local explanation).</li>
-                            <li><b>Audience Switcher:</b> Tailored explanations for <i>Clinician</i>, <i>Patient</i>, and <i>Regulator</i>.</li>
-                            <li><b>Uncertainty & Conflict Checks:</b> Stability under noise, input quality warnings, and when explanations can mislead.</li>
-                        </ul>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
+        if current_img is not None:
+            preview_model_obj = (
+                result["model_obj"]
+                if (result and "model_obj" in result)
+                else (active_entry["model"] if active_entry else None)
+            )
+            preview_feats = (
+                result["feature_names"]
+                if (result and "feature_names" in result)
+                else active_feature_names
+            )
+            local_pix = result.get("pixel_scores") if result else None
+            if preview_model_obj is not None and st.session_state.show_overlay:
+                display_img = build_attention_overlay(
+                    current_img,
+                    preview_model_obj,
+                    preview_feats,
+                    st.session_state.input_values if (result and len(preview_feats) == len(active_feature_names)) else None,
+                    local_pixel_scores=local_pix,
                 )
             else:
-                urgency = result["urgency"]
-                st.markdown(render_tier_header_html(urgency), unsafe_allow_html=True)
-                st.markdown(
-                    render_hero_metric_html(
-                        urgency,
-                        result["confidence"],
-                        result["n_samples"],
-                        TIER_INSIGHTS.get(urgency, ""),
-                        confidence_label="Leaf Purity" if result["is_tree"] else "Ensemble Confidence",
-                        sample_note=(
-                            f"n = {result['n_samples']} training cases"
-                            if result["is_tree"]
-                            else f"{result['n_samples']} trees (post-hoc local attribution)"
-                        ),
-                    ),
-                    unsafe_allow_html=True,
-                )
+                display_img = current_img
 
-                audience = st.radio(
-                    "Explanation Audience",
-                    ["Clinician", "Patient", "Regulator"],
-                    horizontal=True,
-                    label_visibility="collapsed",
-                    key="audience",
-                )
+            st.markdown(render_hero_xray_html(display_img), unsafe_allow_html=True)
+            st.toggle("Show attention overlay", key="show_overlay")
+        else:
+            st.markdown(render_hero_xray_html(None), unsafe_allow_html=True)
 
-                if audience == "Clinician":
-                    f_list = ", ".join(f.replace("_", " ") for f in result["findings"]) or "None noted"
-                    path_str = " → ".join(result["path_steps"]) if result["path_steps"] else "No split conditions"
-                    path_heading = (
-                        f"Decision Path ({result['n_samples']} leaf samples)"
-                        if result["is_tree"]
-                        else f"Top Post-Hoc Local Perturbations ({result['n_samples']} trees)"
+        if st.session_state.quality_warnings:
+            st.info("Input Quality Flag: " + " ".join(st.session_state.quality_warnings))
+
+        m1, m2, m3 = st.columns(3, gap="small")
+        with m1:
+            age = st.number_input("Age", min_value=1, max_value=120, value=45)
+        with m2:
+            gender = st.selectbox("Gender", ["M", "F"], format_func=lambda v: "Male" if v == "M" else "Female")
+        with m3:
+            view_position = st.selectbox("View", ["PA", "AP"])
+
+        active_legacy_findings = [f for f in ALL_NIH_FINDINGS if f in active_feature_names]
+        findings_label = (
+            "Clinical Context Findings (Conflict Audit Only — NOT Model Inputs)"
+            if active_is_leak_free
+            else "Supplied Radiological Findings (Legacy Model Inputs)"
+        )
+        selected_findings = st.multiselect(
+            findings_label,
+            options=ALL_NIH_FINDINGS if active_is_leak_free else active_legacy_findings,
+            format_func=lambda v: v.replace("_", " "),
+            help=(
+                "Used solely to check whether the image-only prediction contradicts clinician observations."
+                if active_is_leak_free
+                else "Legacy model reads these flags directly as predictive features."
+            ),
+        )
+
+        use_safety_thresh = st.checkbox(
+            "Apply safety-tuned high-acuity escalation threshold",
+            value=bool(active_default_thresh is not None),
+            disabled=not active_is_leak_free,
+            help="Escalates to Urgent/Critical if P(Urgent) + P(Critical) meets the threshold.",
+        )
+        active_threshold = None
+        if active_is_leak_free and use_safety_thresh:
+            clamped_default = min(max(float(active_default_thresh or 0.35), 0.15), 0.70)
+            active_threshold = st.slider(
+                "Escalation Threshold P(Urgent + Critical)",
+                min_value=0.15,
+                max_value=0.70,
+                value=clamped_default,
+                step=0.05,
+            )
+
+        if not model_registry:
+            st.info(f"Predictions unavailable: {demo_error or model_error or 'Install scikit-learn to enable inference.'}")
+
+        if st.button("Analyse Case", type="primary", use_container_width=True, disabled=not bool(model_registry)):
+            if st.session_state.uploaded_image is None:
+                st.info("Please upload a valid chest X-ray image first.")
+            else:
+                try:
+                    active_model = active_entry["model"]
+                    x_vec = build_input(
+                        st.session_state.uploaded_image,
+                        age,
+                        gender,
+                        view_position,
+                        selected_findings,
+                        active_feature_names,
+                        include_findings=not active_is_leak_free,
+                        medians=active_medians,
                     )
-                    thresh_str = (
-                        f" · Safety threshold P(high) ≥ {result['threshold_used']:.2f}"
-                        if result["threshold_used"] is not None
-                        else ""
+                    expected = getattr(active_model, "n_features_in_", x_vec.shape[1])
+                    if x_vec.shape[1] != expected:
+                        raise ValueError(f"Model expects {expected} features, prepared {x_vec.shape[1]}.")
+
+                    probs = aligned_model_probs(active_model, x_vec, active_classes)
+                    urgency = predict_tier_from_probs(probs, active_threshold)
+                    confidence = probs.get(urgency, 0.5)
+                    is_tree = hasattr(active_model, "tree_") and hasattr(active_model, "decision_path")
+
+                    factors, path_steps, sample_stat, pixel_scores = explain_case(
+                        active_model, x_vec, active_feature_names, active_classes, urgency, active_medians
                     )
-                    aud_html = (
-                        f"<b>Technical Rationale ({result['model_name']}):</b> {result['age']}y "
-                        f"{'Male' if result['gender']=='M' else 'Female'} ({result['view_position']} view), "
-                        f"context findings: <i>{f_list}</i>{thresh_str}.<br>"
-                        f"<b>{path_heading}:</b> <code>{path_str}</code>"
-                    )
-                elif audience == "Patient":
-                    aud_html = (
-                        f"<b>Plain-Language Summary:</b> {TIER_INSIGHTS.get(urgency, '')} "
-                        "Your care team will review the X-ray and your symptoms to decide next steps. "
-                        "<b>This is not a medical diagnosis.</b>"
-                    )
-                else:
-                    n_overrides = sum(1 for x in st.session_state.audit_log if x["clinician_action"] == "Override")
-                    mode_tag = "Leak-free (image + metadata only)" if is_leak_free else "Legacy prototype (includes finding inputs)"
-                    aud_html = (
-                        f"<b>Governance & Audit:</b> Model <code>{result['model_name']}</code> | "
-                        f"{len(feature_names)} features | Mode: <b>{mode_tag}</b>.<br>"
-                        f"<b>Intended Use:</b> Academic explainability demonstration. <b>Non-Intended Use:</b> Autonomous clinical triage. "
-                        f"<b>Logged Overrides:</b> {n_overrides}."
+                    stability_score = compute_local_stability(
+                        active_model, x_vec, active_feature_names, active_classes, urgency, active_medians, factors
                     )
 
-                st.markdown(
-                    f'<div class="glass-card" style="padding:14px 16px;"><div class="section-label">{audience} Explanation</div>'
-                    f'<div style="font-size:0.85rem;color:#0f172a;line-height:1.5;">{aud_html}</div></div>',
-                    unsafe_allow_html=True,
-                )
+                    # Cross-check peer models sharing the same feature schema
+                    disagreement_note = None
+                    peer_predictions = {}
+                    for m_lbl, m_meta in model_registry.items():
+                        if len(m_meta["feature_names"]) == len(active_feature_names) and m_meta["is_leak_free"] == active_is_leak_free:
+                            p_probs = aligned_model_probs(m_meta["model"], x_vec, m_meta["urgency_classes"])
+                            peer_predictions[m_lbl] = predict_tier_from_probs(p_probs, active_threshold)
+                    if len(set(peer_predictions.values())) > 1:
+                        summary_str = "; ".join(f"{k.split(' (')[0]} -> {v}" for k, v in peer_predictions.items())
+                        disagreement_note = f"Inherently interpretable vs. ensemble models disagree ({summary_str})."
 
-                st.markdown('<div class="section-label">Key Areas of Concern (Top Contributing Factors)</div>', unsafe_allow_html=True)
-                top_three = result["factors"][:3]
-                if top_three:
-                    max_abs = max(abs(f["score"]) for f in top_three) or 1.0
-                    k_cols = st.columns(3, gap="small")
-                    for idx, item in enumerate(top_three):
-                        with k_cols[idx]:
-                            st.markdown(render_factor_tile_html(item, max_abs), unsafe_allow_html=True)
-                else:
-                    st.info("No local factor attributions available.")
+                    demo_note = (
+                        "<b>Illustrative demo weights:</b> Active model was fit on synthetic thoracic demo patterns (run <code>NIH_model.ipynb</code> with <code>dataset/</code> for real NIH-trained weights)."
+                        if active_entry["is_demo_fallback"]
+                        else None
+                    )
+                    q_warnings = list(st.session_state.quality_warnings)
+                    conflicts = detect_misleading_conflicts(
+                        urgency=urgency,
+                        findings=selected_findings,
+                        factors=factors,
+                        confidence=confidence,
+                        n_samples=sample_stat,
+                        is_tree=is_tree,
+                        is_leak_free=active_is_leak_free,
+                        quality_warnings=q_warnings,
+                        stability_score=stability_score,
+                        disagreement_note=disagreement_note,
+                        urgency_mapping=active_mapping,
+                        eval_source_note=demo_note,
+                    )
 
-                st.markdown(
-                    render_uncertainty_card_html(
-                        result["confidence"],
-                        result["n_samples"],
-                        is_tree=result["is_tree"],
-                        quality_warnings=result["quality_warnings"],
-                        stability_score=result["stability_score"],
-                    ),
-                    unsafe_allow_html=True,
-                )
+                    st.session_state.input_values = x_vec
+                    st.session_state.analysis_result = {
+                        "case_id": f"CASE-{len(st.session_state.audit_log) + 1:03d}",
+                        "urgency": urgency,
+                        "probabilities": probs,
+                        "confidence": confidence,
+                        "n_samples": sample_stat,
+                        "is_tree": is_tree,
+                        "is_leak_free": active_is_leak_free,
+                        "is_demo_fallback": active_entry["is_demo_fallback"],
+                        "path_steps": path_steps,
+                        "age": age,
+                        "gender": gender,
+                        "view_position": view_position,
+                        "findings": list(selected_findings),
+                        "factors": factors,
+                        "pixel_scores": pixel_scores,
+                        "stability_score": stability_score,
+                        "quality_warnings": q_warnings,
+                        "disagreement_note": disagreement_note,
+                        "peer_predictions": peer_predictions,
+                        "conflicts": conflicts,
+                        "conflicts_count": len(conflicts),
+                        "model_label": selected_model_label,
+                        "model_name": type(active_model).__name__,
+                        "model_obj": active_model,
+                        "feature_names": active_feature_names,
+                        "threshold_used": active_threshold,
+                        "decision": None,
+                    }
+                    st.rerun()
+                except Exception as error:
+                    st.info("Prediction could not be generated.")
+                    st.exception(error)
 
-                st.markdown(render_mislead_card_html(result["conflicts"]), unsafe_allow_html=True)
-
-                st.markdown('<div class="section-label">Clinician Review & Accountability</div>', unsafe_allow_html=True)
-                b1, b2, b3 = st.columns(3, gap="small")
-                with b1:
-                    if st.button("Accept Prediction", type="primary", use_container_width=True):
-                        st.session_state.audit_log.append({
-                            "timestamp": datetime.now().strftime("%H:%M:%S"),
-                            "case_id": result["case_id"],
-                            "model_variant": result["model_name"],
-                            "model_prediction": urgency,
-                            "clinician_action": "Accept",
-                            "final_tier": urgency,
-                            "reason": "Clinician accepted model urgency tier.",
-                        })
-                        result["decision"] = f"Accepted ({urgency})"
-
-                with b2:
-                    with st.popover("Override with Reason", use_container_width=True):
-                        target_tier = st.selectbox("Target Urgency Tier", TIER_ORDER, index=TIER_ORDER.index(urgency) if urgency in TIER_ORDER else 0)
-                        reason_cat = st.selectbox(
-                            "Primary Reason",
-                            [
-                                "Radiographic finding missed by 16x16 model",
-                                "Proxy label mismatch with clinical presentation",
-                                "Artifact / AP projection bias",
-                                "Unstable explanation or model disagreement",
-                                "Other clinical judgment",
-                            ],
-                        )
-                        reason_note = st.text_input("Clinical Note", placeholder="Optional details...")
-                        if st.button("Confirm Override", type="primary", use_container_width=True):
-                            full_reason = f"{reason_cat}: {reason_note}".strip(": ")
-                            st.session_state.audit_log.append({
-                                "timestamp": datetime.now().strftime("%H:%M:%S"),
-                                "case_id": result["case_id"],
-                                "model_variant": result["model_name"],
-                                "model_prediction": urgency,
-                                "clinician_action": "Override",
-                                "final_tier": target_tier,
-                                "reason": full_reason,
-                            })
-                            result["decision"] = f"Overridden to {target_tier}"
-                            st.rerun()
-
-                with b3:
-                    if st.button("Request Second Read", use_container_width=True):
-                        st.session_state.audit_log.append({
-                            "timestamp": datetime.now().strftime("%H:%M:%S"),
-                            "case_id": result["case_id"],
-                            "model_variant": result["model_name"],
-                            "model_prediction": urgency,
-                            "clinician_action": "Second Read",
-                            "final_tier": "Pending Review",
-                            "reason": "Clinician requested second read.",
-                        })
-                        result["decision"] = "Second Read Requested"
-
-                if result.get("decision"):
-                    st.success(f"Recorded: **{result['decision']}**")
-
-                with st.expander(f"Audit Log ({len(st.session_state.audit_log)} entries)", expanded=False):
-                    if st.session_state.audit_log:
-                        st.dataframe(st.session_state.audit_log, use_container_width=True, hide_index=True)
-                        st.download_button(
-                            "Download Audit Log (CSV)",
-                            data=audit_log_to_csv(st.session_state.audit_log),
-                            file_name="meditriage_audit_log.csv",
-                            mime="text/csv",
-                        )
-                    else:
-                        st.caption("No clinician actions logged yet.")
-
-    elif tab_key == "Explainability & Report":
-        st.markdown('<div class="tier-title" style="margin-bottom:12px;">Explainability & Case Report</div>', unsafe_allow_html=True)
+    with right_col:
         result = st.session_state.analysis_result
         if result is None:
-            st.info("Run an analysis in the **Triage Dashboard** tab first to populate the full explainability report.")
+            st.markdown(render_tier_header_html("Awaiting X-ray"), unsafe_allow_html=True)
+            st.markdown(
+                """
+                <div class="glass-card">
+                    <div class="section-label">Explainable Diagnosis Assistant</div>
+                    <p style="font-size:0.9rem;color:#1F2A24;margin:0 0 10px 0;">
+                        Upload a chest radiograph on the left, verify metadata, and click <b>Analyse Case</b> to inspect:
+                    </p>
+                    <ul style="font-size:0.85rem;color:#4E5D55;margin:0;padding-left:18px;line-height:1.6;">
+                        <li><b>Urgency Tier & Confidence:</b> Proxy urgency tier with leaf purity or ensemble probability.</li>
+                        <li><b>Model Comparison:</b> Switch between Decision Tree (rule path) and Random Forest (post-hoc local explanation).</li>
+                        <li><b>Clinician Explanation:</b> Decision path or local perturbation rationale with patient context.</li>
+                        <li><b>Uncertainty & Conflict Checks:</b> Stability under noise, input quality warnings, and when explanations can mislead.</li>
+                    </ul>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
         else:
-            c1, c2 = st.columns(2, gap="large")
-            with c1:
-                stab_txt = f"{result['stability_score']*100:.0f}%" if result["stability_score"] is not None else "N/A"
-                peer_html = ""
-                if len(result["peer_predictions"]) > 1:
-                    peer_str = " | ".join(f"{k.split(' (')[0]}: <b>{v}</b>" for k, v in result["peer_predictions"].items())
-                    peer_html = f"<p><b>Model Comparison:</b> {peer_str}</p>"
-                st.markdown(
-                    f"""
-                    <div class="glass-card">
-                        <div class="section-label">Case Summary</div>
-                        <p><b>Case ID:</b> {result['case_id']}</p>
-                        <p><b>Active Model:</b> {result['model_label']}</p>
-                        <p><b>Predicted Tier:</b> {result['urgency']}</p>
-                        <p><b>Confidence / Purity:</b> {result['confidence']*100:.1f}%</p>
-                        <p><b>Local Stability (σ=0.01):</b> {stab_txt}</p>
-                        <p><b>Patient:</b> {result['age']}y {'Male' if result['gender']=='M' else 'Female'} · {result['view_position']}</p>
-                        <p><b>Context Findings:</b> {', '.join(f.replace('_',' ') for f in result['findings']) or 'None'}</p>
-                        {peer_html}
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-            with c2:
-                st.markdown('<div class="glass-card"><div class="section-label">Local Factor Contributions</div>', unsafe_allow_html=True)
-                st.dataframe(
-                    [{"Factor": f["feature"], "Signed Contribution": round(f["score"], 4)} for f in result["factors"]],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-                st.markdown("</div>", unsafe_allow_html=True)
+            urgency = result["urgency"]
+            st.markdown(render_tier_header_html(urgency), unsafe_allow_html=True)
+            st.markdown(
+                render_hero_metric_html(
+                    urgency,
+                    result["confidence"],
+                    result["n_samples"],
+                    TIER_INSIGHTS.get(urgency, ""),
+                    confidence_label="Leaf Purity" if result["is_tree"] else "Ensemble Confidence",
+                    sample_note=(
+                        f"n = {result['n_samples']} training cases"
+                        if result["is_tree"]
+                        else f"{result['n_samples']} trees (post-hoc local attribution)"
+                    ),
+                ),
+                unsafe_allow_html=True,
+            )
 
+            f_list = ", ".join(f.replace("_", " ") for f in result["findings"]) or "None noted"
+            path_str = " → ".join(result["path_steps"]) if result["path_steps"] else "No split conditions"
+            path_heading = (
+                f"Decision Path ({result['n_samples']} leaf samples)"
+                if result["is_tree"]
+                else f"Top Post-Hoc Local Perturbations ({result['n_samples']} trees)"
+            )
+            thresh_str = (
+                f" · Safety threshold P(high) ≥ {result['threshold_used']:.2f}"
+                if result["threshold_used"] is not None
+                else ""
+            )
+            aud_html = (
+                f"<b>Technical Rationale ({result['model_name']}):</b> {result['age']}y "
+                f"{'Male' if result['gender']=='M' else 'Female'} ({result['view_position']} view), "
+                f"context findings: <i>{f_list}</i>{thresh_str}.<br>"
+                f"<b>{path_heading}:</b> <code>{path_str}</code>"
+            )
+
+            st.markdown(
+                f'<div class="glass-card" style="padding:14px 16px;"><div class="section-label">Clinician Explanation</div>'
+                f'<div style="font-size:0.85rem;color:#1F2A24;line-height:1.5;">{aud_html}</div></div>',
+                unsafe_allow_html=True,
+            )
+
+            st.markdown('<div class="section-label">Key Areas of Concern (Top Contributing Factors)</div>', unsafe_allow_html=True)
+            top_three = result["factors"][:3]
+            if top_three:
+                max_abs = max(abs(f["score"]) for f in top_three) or 1.0
+                k_cols = st.columns(len(top_three), gap="small")
+                for idx, item in enumerate(top_three):
+                    with k_cols[idx]:
+                        st.markdown(render_factor_tile_html(item, max_abs), unsafe_allow_html=True)
+            else:
+                st.info("No local factor attributions available.")
+
+            st.markdown(
+                render_uncertainty_card_html(
+                    result["confidence"],
+                    result["n_samples"],
+                    is_tree=result["is_tree"],
+                    quality_warnings=result["quality_warnings"],
+                    stability_score=result["stability_score"],
+                ),
+                unsafe_allow_html=True,
+            )
+
+            st.markdown(render_mislead_card_html(result["conflicts"]), unsafe_allow_html=True)
+
+            st.markdown('<div class="section-label">Clinician Review & Accountability</div>', unsafe_allow_html=True)
+            b1, b2, b3 = st.columns(3, gap="small")
+            with b1:
+                if st.button("Accept Prediction", type="primary", use_container_width=True):
+                    st.session_state.audit_log.append({
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "case_id": result["case_id"],
+                        "model_variant": result["model_name"],
+                        "model_prediction": urgency,
+                        "clinician_action": "Accept",
+                        "final_tier": urgency,
+                        "reason": "Clinician accepted model urgency tier.",
+                    })
+                    result["decision"] = f"Accepted ({urgency})"
+
+            with b2:
+                with st.popover("Override with Reason", use_container_width=True):
+                    target_tier = st.selectbox("Target Urgency Tier", TIER_ORDER, index=TIER_ORDER.index(urgency) if urgency in TIER_ORDER else 0)
+                    reason_cat = st.selectbox(
+                        "Primary Reason",
+                        [
+                            "Radiographic finding missed by 16x16 model",
+                            "Proxy label mismatch with clinical presentation",
+                            "Artifact / AP projection bias",
+                            "Unstable explanation or model disagreement",
+                            "Other clinical judgment",
+                        ],
+                    )
+                    reason_note = st.text_input("Clinical Note", placeholder="Optional details...")
+                    if st.button("Confirm Override", type="primary", use_container_width=True):
+                        full_reason = f"{reason_cat}: {reason_note}".strip(": ")
+                        st.session_state.audit_log.append({
+                            "timestamp": datetime.now().strftime("%H:%M:%S"),
+                            "case_id": result["case_id"],
+                            "model_variant": result["model_name"],
+                            "model_prediction": urgency,
+                            "clinician_action": "Override",
+                            "final_tier": target_tier,
+                            "reason": full_reason,
+                        })
+                        result["decision"] = f"Overridden to {target_tier}"
+                        st.rerun()
+
+            with b3:
+                if st.button("Request Second Read", use_container_width=True):
+                    st.session_state.audit_log.append({
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "case_id": result["case_id"],
+                        "model_variant": result["model_name"],
+                        "model_prediction": urgency,
+                        "clinician_action": "Second Read",
+                        "final_tier": "Pending Review",
+                        "reason": "Clinician requested second read.",
+                    })
+                    result["decision"] = "Second Read Requested"
+
+            if result.get("decision"):
+                st.info(f"Recorded: **{result['decision']}**")
+
+            with st.expander(f"Audit Log ({len(st.session_state.audit_log)} entries)", expanded=False):
+                if st.session_state.audit_log:
+                    st.dataframe(st.session_state.audit_log, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "Download Audit Log (CSV)",
+                        data=audit_log_to_csv(st.session_state.audit_log),
+                        file_name="meditriage_audit_log.csv",
+                        mime="text/csv",
+                    )
+                else:
+                    st.caption("No clinician actions logged yet.")
+
+elif tab_key == "Explainability & Report":
+    st.markdown('<div class="tier-title" style="margin-bottom:12px;">Explainability & Case Report</div>', unsafe_allow_html=True)
+    result = st.session_state.analysis_result
+    if result is None:
+        st.info("Run an analysis in the **Triage Dashboard** tab first to populate the full explainability report.")
     else:
-        st.markdown('<div class="tier-title" style="margin-bottom:12px;">Model & Dataset Governance</div>', unsafe_allow_html=True)
         c1, c2 = st.columns(2, gap="large")
         with c1:
-            mode_status = "Leak-Free (Image + Metadata Only)" if is_leak_free else "Legacy Finding-Augmented Checkpoint"
-            loaded_models_str = ", ".join(available_models.keys()) if available_models else "None"
+            stab_txt = f"{result['stability_score']*100:.0f}%" if result["stability_score"] is not None else "N/A"
+            peer_html = ""
+            if len(result["peer_predictions"]) > 1:
+                peer_str = " | ".join(f"{k.split(' (')[0]}: <b>{v}</b>" for k, v in result["peer_predictions"].items())
+                peer_html = f"<p><b>Model Comparison:</b> {peer_str}</p>"
             st.markdown(
                 f"""
                 <div class="glass-card">
-                    <div class="section-label">Saved Model Artifacts</div>
-                    <p><b>Path:</b> <code>models/urgency_model.pkl</code></p>
-                    <p><b>Pipeline Mode:</b> {mode_status}</p>
-                    <p><b>Loaded Models:</b> {loaded_models_str}</p>
-                    <p><b>Features:</b> {len(feature_names)}</p>
-                    <p><b>Classes:</b> {', '.join(urgency_classes)}</p>
+                    <div class="section-label">Case Summary</div>
+                    <p><b>Case ID:</b> {result['case_id']}</p>
+                    <p><b>Active Model:</b> {result['model_label']}</p>
+                    <p><b>Predicted Tier:</b> {result['urgency']}</p>
+                    <p><b>Confidence / Purity:</b> {result['confidence']*100:.1f}%</p>
+                    <p><b>Local Stability (σ=0.01):</b> {stab_txt}</p>
+                    <p><b>Patient:</b> {result['age']}y {'Male' if result['gender']=='M' else 'Female'} · {result['view_position']}</p>
+                    <p><b>Context Findings:</b> {', '.join(f.replace('_',' ') for f in result['findings']) or 'None'}</p>
+                    {peer_html}
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
         with c2:
-            st.markdown(
-                """
-                <div class="glass-card">
-                    <div class="section-label">Dataset & Limitations</div>
-                    <p>Built on the <b>NIH ChestX-ray14</b> schema using a complete 14-finding proxy urgency mapping (zero silent image drops).</p>
-                    <p style="color:#9a3412;font-weight:600;margin-bottom:0;">
-                        Academic demonstration only — not validated for clinical diagnosis or real patient triage.
-                    </p>
-                </div>
-                """,
-                unsafe_allow_html=True,
+            st.markdown('<div class="glass-card"><div class="section-label">Local Factor Contributions</div>', unsafe_allow_html=True)
+            st.dataframe(
+                [{"Factor": f["feature"], "Signed Contribution": round(f["score"], 4)} for f in result["factors"]],
+                use_container_width=True,
+                hide_index=True,
             )
-
-        st.markdown('<div class="section-label">Proxy Urgency Mapping (All 14 NIH Findings)</div>', unsafe_allow_html=True)
-        mapping_rows = [
-            {"NIH Finding": f.replace("_", " "), "Proxy Urgency Tier": urgency_mapping.get(f, "Unmapped")}
-            for f in ALL_NIH_FINDINGS
-        ]
-        st.dataframe(mapping_rows, use_container_width=True, hide_index=True)
-
-        eval_summary = saved_data.get("eval_summary") if saved_data else None
-        if eval_summary:
-            st.markdown('<div class="section-label">Measured Leak-Free Test & Explanation Quality Metrics</div>', unsafe_allow_html=True)
-            metric_rows = []
-            for label_key, dict_key in [
-                ("Decision Tree (Interpretable)", "decision_tree_test"),
-                ("Random Forest (argmax)", "random_forest_test"),
-                (f"Random Forest (tau={eval_summary.get('urgent_threshold', 0.35):.2f})", "random_forest_tuned_test"),
-            ]:
-                m = eval_summary.get(dict_key, {})
-                if m:
-                    metric_rows.append({
-                        "Model": label_key,
-                        "Macro-F1": round(m.get("Macro-F1", 0.0), 4),
-                        "Critical Recall": round(m.get("Critical Recall", 0.0), 4),
-                        "Urgent Recall": round(m.get("Urgent Recall", 0.0), 4),
-                        "Macro Specificity": round(m.get("Macro Specificity", 0.0), 4),
-                        "Multiclass Brier": round(m.get("Multiclass Brier", 0.0), 4),
-                        "High-Acuity ECE": round(m.get("High-Acuity ECE", 0.0), 4),
-                    })
-            if metric_rows:
-                st.dataframe(metric_rows, use_container_width=True, hide_index=True)
-
-            exp_q = eval_summary.get("explanation_quality", {})
-            if exp_q:
-                st.markdown('<div class="section-label">Explanation Quality Comparison</div>', unsafe_allow_html=True)
-                exp_rows = [{"Model": mname, **vals} for mname, vals in exp_q.items()]
-                st.dataframe(exp_rows, use_container_width=True, hide_index=True)
-
-            subgroup_rows = eval_summary.get("subgroup_test", [])
-            if subgroup_rows:
-                st.markdown('<div class="section-label">Subgroup Performance Breakdown (Test Set)</div>', unsafe_allow_html=True)
-                st.dataframe(subgroup_rows, use_container_width=True, hide_index=True)
-        else:
-            st.info(
-                "No measured leak-free `eval_summary` is embedded in the currently loaded `models/urgency_model.pkl`. "
-                "Execute `NIH_model.ipynb` against the NIH ChestX-ray14 dataset to populate test, calibration, subgroup, and explanation-quality metrics."
-            )
+            st.markdown("</div>", unsafe_allow_html=True)
