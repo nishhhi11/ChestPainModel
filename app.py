@@ -32,7 +32,17 @@ st.set_page_config(
 )
 
 PROJECT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = PROJECT_DIR / "models" / "urgency_model_densenet.pkl"
+MODEL_PATH = PROJECT_DIR / "models" / "urgency_model_eda_candidate.pkl"
+EVALUATED_MODEL_BLOB = "3b853df3c3cfda29cdfe822b4a25114ac7fca7ed"
+EXPERT_RESULTS = [
+    {"Model": "Decision Tree", "Accuracy": 0.7716, "Precision": 0.8165, "Recall": 0.7722, "F1-score": 0.7938},
+    {"Model": "Random Forest", "Accuracy": 0.7790, "Precision": 0.8190, "Recall": 0.7852, "F1-score": 0.8018},
+]
+ORIGINAL_RESULTS = [
+    {"Model": "Decision Tree", "Accuracy": 0.6420, "Precision": 0.6032, "Recall": 0.6921, "F1-score": 0.6446},
+    {"Model": "Random Forest", "Accuracy": 0.6420, "Precision": 0.6018, "Recall": 0.7000, "F1-score": 0.6472},
+]
+PERFORMANCE_METRICS = ("Accuracy", "Precision", "Recall", "F1-score")
 
 ALL_NIH_FINDINGS = [
     "Atelectasis",
@@ -81,7 +91,7 @@ def load_saved_model(path, modified_time):
     saved = joblib.load(path)
     required = {"model", "dt_model", "rf_model", "feature_names", "feature_medians", "urgency_classes", "feature_extractor"}
     if not isinstance(saved, dict) or not required.issubset(saved):
-        raise ValueError("Invalid binary model bundle. Run NIH_model_densenet.ipynb again.")
+        raise ValueError("Invalid binary model bundle. Run NIH_model_eda.ipynb again.")
     if list(saved["urgency_classes"]) != TIER_ORDER:
         raise ValueError("Expected Routine Review and Urgent Review classes.")
     expected = FEATURE_SETS.get(saved["feature_extractor"])
@@ -92,7 +102,20 @@ def load_saved_model(path, modified_time):
     for key in ("dt_model", "rf_model"):
         if list(saved[key].classes_) != [0, 1] or saved[key].n_features_in_ != len(expected):
             raise ValueError(f"Invalid class or feature schema for {key}.")
+        threshold = float(saved.get("decision_thresholds", {}).get(key, -1))
+        if not 0 <= threshold <= 1:
+            raise ValueError(f"Missing or invalid decision threshold for {key}.")
+    content = Path(path).read_bytes()
+    blob = hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
+    saved["verified_expert_evaluation"] = blob == EVALUATED_MODEL_BLOB
     return saved
+
+
+def format_performance(rows):
+    return [
+        {"Model": row["Model"], **{metric: f"{row[metric]:.2%}" for metric in PERFORMANCE_METRICS}}
+        for row in rows
+    ]
 
 
 def check_image_quality(image: Image.Image) -> list[str]:
@@ -316,7 +339,7 @@ def detect_misleading_conflicts(
     if not is_leak_free:
         conflicts.append(
             "<b>Legacy checkpoint target-leakage warning:</b> This <code>.pkl</code> file includes finding checkboxes inside <code>X</code>, "
-            "so predictions can ignore X-ray pixels when findings are left unchecked. Re-run <code>NIH_model_densenet.ipynb</code> to generate the leak-free model."
+            "so predictions can ignore X-ray pixels when findings are left unchecked. Re-run <code>NIH_model_eda.ipynb</code> to generate the leak-free model."
         )
 
 
@@ -544,7 +567,7 @@ if tab_key == "Triage Dashboard":
         )
 
         if not model_registry:
-            st.error(f"Model unavailable: {model_error or 'Run NIH_model_densenet.ipynb to generate models/urgency_model_densenet.pkl.'}")
+            st.error(f"Model unavailable: {model_error or 'Run NIH_model_eda.ipynb to generate models/urgency_model_eda_candidate.pkl.'}")
 
         if result and (result["age"], result["gender"], result["view_position"], result["findings"]) != (age, gender, view_position, list(selected_findings)):
             st.session_state.analysis_result = None
@@ -671,7 +694,7 @@ if tab_key == "Triage Dashboard":
                     result["confidence"],
                     result["n_samples"],
                     TIER_INSIGHTS.get(urgency, ""),
-                    confidence_label="Leaf Purity" if result["is_tree"] else "Model Probability",
+                    confidence_label="Leaf Class Score" if result["is_tree"] else "Model Score",
                     sample_note=(
                         f"n = {result['n_samples']} training cases"
                         if result["is_tree"]
@@ -803,15 +826,24 @@ elif tab_key == "Explainability & Report":
     st.markdown('<div class="tier-title" style="margin-bottom:12px;">Explainability & Case Report</div>', unsafe_allow_html=True)
     if saved_data is not None:
         summary = saved_data.get("eval_summary", {})
-        rows = []
-        for label, key in (("Decision Tree", "decision_tree_test"), ("Random Forest", "random_forest_test")):
+        if saved_data.get("verified_expert_evaluation"):
+            st.markdown('<div class="section-label">Model Performance — Expert-Label Evaluation</div>', unsafe_allow_html=True)
+            st.dataframe(format_performance(EXPERT_RESULTS), use_container_width=True, hide_index=True)
+            st.caption("810 previously evaluated PA chest X-rays · Radiologist-reviewed findings mapped to urgency proxies, not clinical urgency labels. Precision, recall and F1 refer to Urgent Review.")
+            with st.expander("Original NIH labels — same 810 images"):
+                st.dataframe(format_performance(ORIGINAL_RESULTS), use_container_width=True, hide_index=True)
+        else:
+            st.info("Expert-label results are not displayed because the loaded checkpoint differs from the evaluated model. Re-evaluate this checkpoint before reporting expert scores.")
+
+        validation_rows = []
+        for label, key in (("Decision Tree", "decision_tree_validation"), ("Random Forest", "random_forest_validation")):
             scores = summary.get(key, {})
-            if all(metric in scores for metric in ("Accuracy", "Precision", "Recall", "F1-score")):
-                rows.append({"Model": label, **{metric: f"{scores[metric]:.2%}" for metric in ("Accuracy", "Precision", "Recall", "F1-score")}})
-        if rows:
-            st.markdown('<div class="section-label">Model Performance — Fixed Test Set</div>', unsafe_allow_html=True)
-            st.dataframe(rows, use_container_width=True, hide_index=True)
-            st.caption(f"Test images: {summary.get('test_sample_size', 'N/A')} · Precision, recall and F1 refer to Urgent Review. Previously evaluated test set for comparison. Proxy labels; academic prototype only.")
+            if all(metric in scores for metric in PERFORMANCE_METRICS):
+                validation_rows.append({"Model": label, **scores})
+        if validation_rows:
+            with st.expander("Validation performance — original NIH labels"):
+                st.dataframe(format_performance(validation_rows), use_container_width=True, hide_index=True)
+                st.caption(f"Validation images: {summary.get('val_sample_size', 'N/A')} · Original finding-based proxy labels.")
     result = st.session_state.analysis_result
     if result is None:
         st.info("Run an analysis in the **Triage Dashboard** tab first to populate the full explainability report.")
