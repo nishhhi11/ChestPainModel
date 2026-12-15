@@ -3,11 +3,12 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
-import cv2
 import joblib
 import numpy as np
 import streamlit as st
+import torch
 from PIL import Image
+from torchvision import models, transforms
 
 from ui.components import (
     TIER_ORDER,
@@ -103,21 +104,19 @@ def check_image_quality(image: Image.Image) -> list[str]:
     return warnings
 
 
-def compute_hog_features(gray_img: np.ndarray, cells: int = 4, bins: int = 9) -> np.ndarray:
-    gx = cv2.Sobel(gray_img, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray_img, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.hypot(gx, gy)
-    ang = np.rad2deg(np.arctan2(gy, gx)) % 180.0
-    h, w = gray_img.shape
-    ch, cw = h // cells, w // cells
-    feats = []
-    for r in range(cells):
-        for c in range(cells):
-            m_cell = mag[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
-            a_cell = ang[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
-            hist, _ = np.histogram(a_cell, bins=bins, range=(0.0, 180.0), weights=m_cell)
-            feats.append(hist / (np.linalg.norm(hist) + 1e-6))
-    return np.concatenate(feats).astype(np.float32)
+@st.cache_resource
+def load_mobilenet_extractor():
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    weights = models.MobileNet_V3_Small_Weights.DEFAULT
+    net = models.mobilenet_v3_small(weights=weights)
+    net.classifier = torch.nn.Identity()
+    net.eval().to(device)
+    tf = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    return net, tf, device
 
 
 def build_input(
@@ -130,42 +129,27 @@ def build_input(
     include_findings: bool,
     medians: np.ndarray | None = None,
 ) -> np.ndarray:
-    has_hog = any(n.startswith("HOG_") for n in names)
-    raw_gray = np.asarray(image.convert("L"), dtype=np.uint8)
-    if has_hog:
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        enhanced = clahe.apply(cv2.resize(raw_gray, (128, 128), interpolation=cv2.INTER_AREA))
-        gray_16 = cv2.resize(enhanced, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-    else:
-        enhanced = None
-        gray_16 = cv2.resize(raw_gray, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-
-    dx = np.abs(np.diff(gray_16, axis=1)).mean()
-    dy = np.abs(np.diff(gray_16, axis=0)).mean()
-
     values = {
         "Patient Age": float(patient_age),
         "Gender": {"M": 1.0, "F": 0.0}.get(patient_gender, -1.0),
         "View Position": {"PA": 1.0, "AP": 0.0}.get(position, -1.0),
-        "Image Mean Intensity": float(np.mean(gray_16)),
-        "Image Contrast Std": float(np.std(gray_16)),
-        "Upper Lung Mean": float(np.mean(gray_16[0:5, 2:14])),
-        "Mid Lung Mean": float(np.mean(gray_16[5:11, 2:14])),
-        "Lower Lung Mean": float(np.mean(gray_16[11:16, 2:14])),
-        "Left-Right Asymmetry": float(abs(np.mean(gray_16[:, :8]) - np.mean(gray_16[:, 8:]))),
-        "Edge Gradient Density": float(0.5 * (dx + dy)),
     }
 
     if include_findings:
         for finding in findings:
             values[finding] = 1.0
 
-    for index, pixel in enumerate(gray_16.flatten()):
-        values[f"Pixel_{index}"] = float(pixel)
-
-    if has_hog and enhanced is not None:
-        for index, hval in enumerate(compute_hog_features(enhanced)):
-            values[f"HOG_{index}"] = float(hval)
+    if any(n.startswith("CNN_") for n in names):
+        net, tf, device = load_mobilenet_extractor()
+        with torch.no_grad():
+            tensor_img = tf(image.convert("RGB")).unsqueeze(0).to(device)
+            emb = net(tensor_img).cpu().numpy().flatten()
+        for index, val in enumerate(emb):
+            values[f"CNN_{index}"] = float(val)
+    else:
+        gray_16 = np.asarray(image.convert("L").resize((16, 16)), dtype=np.float32) / 255.0
+        for index, pixel in enumerate(gray_16.flatten()):
+            values[f"Pixel_{index}"] = float(pixel)
 
     row = []
     for idx, name in enumerate(names):
@@ -312,7 +296,7 @@ def explain_case(model, input_values, feature_names, urgency_classes, predicted_
 
 
 def compute_local_stability(model, input_values, feature_names, urgency_classes, predicted_urgency, medians, base_factors):
-    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith("Pixel_") or name.startswith("HOG_")]
+    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith(("Pixel_", "CNN_"))]
     if not pixel_indices or not base_factors:
         return None
     rng = np.random.default_rng(42)
@@ -385,7 +369,7 @@ def detect_misleading_conflicts(
 
 
     conflicts.append(
-        "<b>16×16 pixel compression & proxy labels:</b> Downsampling loses fine lesions, and NIH ChestX-ray14 labels are rule-derived proxies rather than radiologist urgency grades."
+        "<b>CNN embeddings & proxy labels:</b> Frozen MobileNetV3 embeddings (<code>CNN_0..CNN_575</code>) are abstract visual features rather than identifiable medical findings, and NIH ChestX-ray14 labels are rule-derived proxies rather than radiologist urgency grades."
     )
     return conflicts
 
@@ -409,6 +393,8 @@ for key, default in {
     "toast_dismissed": False,
     "audit_log": [],
     "uploaded_image": None,
+    "last_file_key": None,
+    "last_model_label": None,
     "input_values": None,
     "quality_warnings": [],
 }.items():
@@ -495,6 +481,12 @@ if tab_key == "Triage Dashboard":
             type=["png", "jpg", "jpeg"],
         )
         if uploaded_file is not None:
+            file_key = f"{uploaded_file.name}:{uploaded_file.size}"
+            if st.session_state.last_file_key != file_key:
+                st.session_state.analysis_result = None
+                st.session_state.input_values = None
+                st.session_state.last_file_key = file_key
+                result = None
             try:
                 img = Image.open(uploaded_file).convert("RGB")
                 if max(img.size) > 1600:
@@ -512,6 +504,10 @@ if tab_key == "Triage Dashboard":
             disabled=not bool(model_registry),
             key="selected_model_label",
         )
+        if st.session_state.last_model_label is not None and st.session_state.last_model_label != selected_model_label:
+            st.session_state.analysis_result = None
+            result = None
+        st.session_state.last_model_label = selected_model_label
         active_entry = model_registry.get(selected_model_label)
         active_is_leak_free = bool(active_entry["is_leak_free"]) if active_entry else False
         active_feature_names = active_entry["feature_names"] if active_entry else []
@@ -532,7 +528,8 @@ if tab_key == "Triage Dashboard":
                 else active_feature_names
             )
             local_pix = result.get("pixel_scores") if result else None
-            if preview_model_obj is not None and st.session_state.show_overlay:
+            has_pixel_features = any(n.startswith("Pixel_") for n in preview_feats)
+            if has_pixel_features and preview_model_obj is not None and st.session_state.show_overlay:
                 display_img = build_attention_overlay(
                     current_img,
                     preview_model_obj,
@@ -544,7 +541,8 @@ if tab_key == "Triage Dashboard":
                 display_img = current_img
 
             st.markdown(render_hero_xray_html(display_img), unsafe_allow_html=True)
-            st.toggle("Show attention overlay", key="show_overlay")
+            if has_pixel_features:
+                st.toggle("Show attention overlay", key="show_overlay")
         else:
             st.markdown(render_hero_xray_html(None), unsafe_allow_html=True)
 
@@ -576,22 +574,7 @@ if tab_key == "Triage Dashboard":
             ),
         )
 
-        use_safety_thresh = st.checkbox(
-            "Apply safety-tuned high-acuity escalation threshold",
-            value=bool(active_default_thresh is not None),
-            disabled=not active_is_leak_free,
-            help="Escalates to Urgent/Critical if P(Urgent) + P(Critical) meets the threshold.",
-        )
         active_threshold = None
-        if active_is_leak_free and use_safety_thresh:
-            clamped_default = min(max(float(active_default_thresh or 0.35), 0.15), 0.70)
-            active_threshold = st.slider(
-                "Escalation Threshold P(Urgent + Critical)",
-                min_value=0.15,
-                max_value=0.70,
-                value=clamped_default,
-                step=0.05,
-            )
 
         if not model_registry:
             st.error(f"Model unavailable: {model_error or 'Run NIH_model.ipynb to generate models/urgency_model.pkl.'}")

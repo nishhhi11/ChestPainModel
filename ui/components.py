@@ -127,9 +127,6 @@ def render_uncertainty_card_html(
     quality_warnings=None,
     stability_score=None,
 ):
-    conservative_low = max(int(round(confidence * 100)) - (12 if n_samples < 50 else 6), 35)
-    conservative_high = min(int(round(confidence * 100)) - 1, 96) if confidence >= 0.99 else int(round(confidence * 100))
-
     if quality_warnings:
         conf_label = "Input Quality Flagged — Human Review Required"
     elif confidence >= 0.85 and (not is_tree or n_samples >= 30):
@@ -142,7 +139,7 @@ def render_uncertainty_card_html(
     metric_desc = (
         f"Leaf purity {confidence * 100:.1f}% (n similar training cases = {n_samples})"
         if is_tree
-        else f"Ensemble class probability {confidence * 100:.1f}% ({n_samples} trees)"
+        else f"Ensemble vote fraction {confidence * 100:.1f}% ({n_samples} trees)"
     )
     stability_line = (
         f" · Explanation stability: {stability_score * 100:.0f}%"
@@ -160,7 +157,7 @@ def render_uncertainty_card_html(
     caveat_text = (
         "Decision-tree leaf probabilities are uncalibrated and can be overconfident when a leaf has few samples or relies on proxy labels."
         if is_tree
-        else "Random Forest probabilities reflect ensemble voting over proxy labels and are not calibrated clinical risk probabilities."
+        else "Random Forest vote fractions reflect ensemble agreement over proxy labels and are not calibrated clinical probabilities."
     )
 
     marker_pct = min(max(confidence * 100, 6), 94)
@@ -170,7 +167,7 @@ def render_uncertainty_card_html(
         '<div class="section-label" style="margin:0;">Uncertainty & Calibration</div>'
         f'<span style="font-size:0.8rem;font-weight:700;color:#1F2A24;">{conf_label}</span>'
         '</div>'
-        f'<div style="font-size:0.86rem;font-weight:600;color:#1F2A24;margin-top:6px;">{metric_desc} · Estimated range {conservative_low}%–{conservative_high}%{stability_line}</div>'
+        f'<div style="font-size:0.86rem;font-weight:600;color:#1F2A24;margin-top:6px;">{metric_desc}{stability_line}</div>'
         '<div class="scale-track" style="margin-top:10px;">'
         f'<div class="scale-marker" style="left:{marker_pct:.1f}%;"></div>'
         '</div>'

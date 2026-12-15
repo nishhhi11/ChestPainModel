@@ -42,8 +42,7 @@ def build_attention_overlay(image, model, feature_names, input_values=None, loca
     if grid.max() > 0:
         norm = grid / grid.max()
     else:
-        yy, xx = np.mgrid[0:16, 0:16]
-        norm = np.exp(-(((xx - 7.5) ** 2 + (yy - 7.5) ** 2) / 18.0)).astype(np.float32)
+        return image
 
     mask_img = Image.fromarray((norm * 255).astype(np.uint8), mode="L").resize(
         image.size, Image.Resampling.BICUBIC
