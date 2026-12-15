@@ -1,5 +1,3 @@
-"""Reusable HTML component builders for MediTriage."""
-
 from ui.heatmap import image_to_base64
 
 TIER_ORDER = ["Normal", "Non-urgent", "Urgent", "Critical"]
