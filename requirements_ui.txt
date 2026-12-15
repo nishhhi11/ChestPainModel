@@ -5,3 +5,4 @@ joblib
 scikit-learn
 torch
 torchvision
+torchxrayvision
