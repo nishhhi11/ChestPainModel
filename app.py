@@ -10,7 +10,7 @@ import numpy as np
 import streamlit as st
 import torch
 from PIL import Image
-from torchvision import models, transforms
+from xray_features import FEATURE_SETS, SCORE_NAMES, WEIGHTS, load_densenet, extract_features
 
 from ui.components import (
     TIER_ORDER,
@@ -32,7 +32,7 @@ st.set_page_config(
 )
 
 PROJECT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = PROJECT_DIR / "models" / "urgency_model_binary.pkl"
+MODEL_PATH = PROJECT_DIR / "models" / "urgency_model_densenet.pkl"
 
 ALL_NIH_FINDINGS = [
     "Atelectasis",
@@ -81,12 +81,12 @@ def load_saved_model(path, modified_time):
     saved = joblib.load(path)
     required = {"model", "dt_model", "rf_model", "feature_names", "feature_medians", "urgency_classes", "feature_extractor"}
     if not isinstance(saved, dict) or not required.issubset(saved):
-        raise ValueError("Invalid binary model bundle. Run NIH_model.ipynb again.")
+        raise ValueError("Invalid binary model bundle. Run NIH_model_densenet.ipynb again.")
     if list(saved["urgency_classes"]) != TIER_ORDER:
         raise ValueError("Expected Routine Review and Urgent Review classes.")
-    expected = ["Patient Age", "Gender", "View Position"] + [f"CNN_{i}" for i in range(576)]
-    if saved["feature_extractor"] != "mobilenet_v3_small" or list(saved["feature_names"]) != expected:
-        raise ValueError("This dashboard requires the current MobileNetV3 binary model.")
+    expected = FEATURE_SETS.get(saved["feature_extractor"])
+    if expected is None or list(saved["feature_names"]) != expected or saved.get("pretrained_weights") != WEIGHTS:
+        raise ValueError("This dashboard requires the CheXpert DenseNet candidate bundle.")
     if len(saved["feature_medians"]) != len(expected):
         raise ValueError("Feature medians do not match the saved model.")
     for key in ("dt_model", "rf_model"):
@@ -110,18 +110,9 @@ def check_image_quality(image: Image.Image) -> list[str]:
 
 
 @st.cache_resource
-def load_mobilenet_extractor():
+def load_densenet_extractor():
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    weights = models.MobileNet_V3_Small_Weights.DEFAULT
-    net = models.mobilenet_v3_small(weights=weights)
-    net.classifier = torch.nn.Identity()
-    net.eval().to(device)
-    tf = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-    ])
-    return net, tf, device
+    return load_densenet(device), device
 
 
 def build_input(
@@ -134,37 +125,11 @@ def build_input(
     include_findings: bool,
     medians: np.ndarray | None = None,
 ) -> np.ndarray:
-    values = {
-        "Patient Age": float(patient_age),
-        "Gender": {"M": 1.0, "F": 0.0}.get(patient_gender, -1.0),
-        "View Position": {"PA": 1.0, "AP": 0.0}.get(position, -1.0),
-    }
-
-    if include_findings:
-        for finding in findings:
-            values[finding] = 1.0
-
-    if any(n.startswith("CNN_") for n in names):
-        net, tf, device = load_mobilenet_extractor()
-        with torch.no_grad():
-            tensor_img = tf(image.convert("RGB")).unsqueeze(0).to(device)
-            emb = net(tensor_img).cpu().numpy().flatten()
-        for index, val in enumerate(emb):
-            values[f"CNN_{index}"] = float(val)
-    else:
-        gray_16 = np.asarray(image.convert("L").resize((16, 16)), dtype=np.float32) / 255.0
-        for index, pixel in enumerate(gray_16.flatten()):
-            values[f"Pixel_{index}"] = float(pixel)
-
-    row = []
-    for idx, name in enumerate(names):
-        if name in values:
-            row.append(values[name])
-        elif medians is not None and idx < len(medians):
-            row.append(float(medians[idx]))
-        else:
-            row.append(0.0)
-    return np.asarray([row], dtype=np.float32)
+    net, device = load_densenet_extractor()
+    extracted = extract_features(net, [image], device)[0]
+    values = [float(patient_age), {"M": 1.0, "F": 0.0}.get(patient_gender, -1.0), {"PA": 1.0, "AP": 0.0}.get(position, -1.0)]
+    row = np.concatenate([values, extracted]).astype(np.float32)
+    return row[:len(names)].reshape(1, -1)
 
 
 def aligned_model_probs(model, x_vec: np.ndarray, urgency_classes: list[str]) -> dict[str, float]:
@@ -187,8 +152,8 @@ def aligned_model_probs(model, x_vec: np.ndarray, urgency_classes: list[str]) ->
     return probs
 
 
-def predict_tier_from_probs(probs: dict[str, float]) -> str:
-    return max(probs, key=probs.get)
+def predict_tier_from_probs(probs: dict[str, float], threshold: float = 0.5) -> str:
+    return "Urgent Review" if probs["Urgent Review"] >= threshold else "Routine Review"
 
 
 def analyze_decision_path(model, input_values, feature_names, urgency_classes, predicted_urgency):
@@ -285,12 +250,14 @@ def explain_case(model, input_values, feature_names, urgency_classes, predicted_
 
 
 def compute_local_stability(model, input_values, feature_names, urgency_classes, predicted_urgency, medians, base_factors):
-    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith(("Pixel_", "CNN_"))]
+    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith(("Pixel_", "CNN_")) or name in SCORE_NAMES]
     if not pixel_indices or not base_factors:
         return None
     rng = np.random.default_rng(42)
     noisy = input_values.copy()
     noisy[0, pixel_indices] += rng.normal(0.0, 0.01, size=len(pixel_indices)).astype(np.float32)
+    score_indices = [i for i, name in enumerate(feature_names) if name in SCORE_NAMES]
+    noisy[0, score_indices] = np.clip(noisy[0, score_indices], 0, 1)
     noisy_factors, _, _, _ = explain_case(model, noisy, feature_names, urgency_classes, predicted_urgency, medians)
     set_a = {f["raw_name"] for f in base_factors[:3]}
     set_b = {f["raw_name"] for f in noisy_factors[:3]}
@@ -337,7 +304,7 @@ def detect_misleading_conflicts(
     if stability_score is not None and stability_score < 0.67:
         conflicts.append(
             f"<b>Unstable local attribution ({stability_score * 100:.0f}% overlap):</b> "
-            "Top contributing factors shift under small embedding perturbations (<code>σ = 0.01</code>); treat rankings cautiously."
+            "Top contributing factors shift under small feature-space perturbations (<code>σ = 0.01</code>); treat rankings cautiously."
         )
 
     if disagreement_note:
@@ -349,12 +316,12 @@ def detect_misleading_conflicts(
     if not is_leak_free:
         conflicts.append(
             "<b>Legacy checkpoint target-leakage warning:</b> This <code>.pkl</code> file includes finding checkboxes inside <code>X</code>, "
-            "so predictions can ignore X-ray pixels when findings are left unchecked. Re-run <code>NIH_model.ipynb</code> to generate the leak-free model."
+            "so predictions can ignore X-ray pixels when findings are left unchecked. Re-run <code>NIH_model_densenet.ipynb</code> to generate the leak-free model."
         )
 
 
     conflicts.append(
-        "<b>CNN embeddings & proxy labels:</b> Frozen MobileNetV3 embeddings (<code>CNN_0..CNN_575</code>) are abstract visual features rather than identifiable medical findings, and NIH ChestX-ray14 labels are rule-derived proxies rather than radiologist urgency grades."
+        "<b>Image-derived features & proxy labels:</b> CheXpert DenseNet scores are uncalibrated image-derived signals, not confirmed findings; pooled CNN dimensions, when used, are abstract visual features, and NIH ChestX-ray14 labels are rule-derived proxies rather than radiologist urgency grades."
     )
     return conflicts
 
@@ -401,6 +368,7 @@ if saved_data is not None:
     base_classes = list(saved_data["urgency_classes"])
     base_mapping = dict(saved_data.get("urgency_mapping", DEFAULT_URGENCY_MAPPING))
     base_eval = saved_data.get("eval_summary")
+    thresholds = saved_data.get("decision_thresholds", {})
     for lbl, m_key in [
         ("Decision Tree (Inherently Interpretable)", "dt_model"),
         ("Random Forest (Post-Hoc Local)", "rf_model"),
@@ -408,6 +376,7 @@ if saved_data is not None:
         if m_key in saved_data:
             model_registry[lbl] = {
                 "model": saved_data[m_key],
+                "threshold": float(thresholds.get(m_key, 0.5)),
                 "feature_names": base_feats,
                 "medians": base_medians,
                 "urgency_classes": base_classes,
@@ -419,6 +388,7 @@ if saved_data is not None:
         base_m = saved_data["model"]
         model_registry[f"{type(base_m).__name__} (Saved Model)"] = {
             "model": base_m,
+            "threshold": float(thresholds.get("dt_model" if hasattr(base_m, "tree_") else "rf_model", 0.5)),
             "feature_names": base_feats,
             "medians": base_medians,
             "urgency_classes": base_classes,
@@ -574,7 +544,7 @@ if tab_key == "Triage Dashboard":
         )
 
         if not model_registry:
-            st.error(f"Model unavailable: {model_error or 'Run NIH_model.ipynb to generate models/urgency_model_binary.pkl.'}")
+            st.error(f"Model unavailable: {model_error or 'Run NIH_model_densenet.ipynb to generate models/urgency_model_densenet.pkl.'}")
 
         if result and (result["age"], result["gender"], result["view_position"], result["findings"]) != (age, gender, view_position, list(selected_findings)):
             st.session_state.analysis_result = None
@@ -601,7 +571,7 @@ if tab_key == "Triage Dashboard":
                         raise ValueError(f"Model expects {expected} features, prepared {x_vec.shape[1]}.")
 
                     probs = aligned_model_probs(active_model, x_vec, active_classes)
-                    urgency = predict_tier_from_probs(probs)
+                    urgency = predict_tier_from_probs(probs, active_entry["threshold"])
                     confidence = probs.get(urgency, 0.5)
                     is_tree = hasattr(active_model, "tree_") and hasattr(active_model, "decision_path")
 
@@ -617,7 +587,7 @@ if tab_key == "Triage Dashboard":
                     for m_lbl, m_meta in model_registry.items():
                         if len(m_meta["feature_names"]) == len(active_feature_names) and m_meta["is_leak_free"] == active_is_leak_free:
                             p_probs = aligned_model_probs(m_meta["model"], x_vec, m_meta["urgency_classes"])
-                            peer_predictions[m_lbl] = predict_tier_from_probs(p_probs)
+                            peer_predictions[m_lbl] = predict_tier_from_probs(p_probs, m_meta["threshold"])
                     if len(set(peer_predictions.values())) > 1:
                         summary_str = "; ".join(f"{k.split(' (')[0]} -> {v}" for k, v in peer_predictions.items())
                         disagreement_note = f"Inherently interpretable vs. ensemble models disagree ({summary_str})."
@@ -643,6 +613,7 @@ if tab_key == "Triage Dashboard":
                         "urgency": urgency,
                         "probabilities": probs,
                         "confidence": confidence,
+                        "decision_threshold": active_entry["threshold"],
                         "n_samples": sample_stat,
                         "is_tree": is_tree,
                         "is_leak_free": active_is_leak_free,
@@ -685,7 +656,7 @@ if tab_key == "Triage Dashboard":
                         <li><b>Urgency Tier & Confidence:</b> Proxy urgency tier with leaf purity or ensemble probability.</li>
                         <li><b>Model Comparison:</b> Switch between Decision Tree (rule path) and Random Forest (post-hoc local explanation).</li>
                         <li><b>Clinician Explanation:</b> Decision path or local perturbation rationale with patient context.</li>
-                        <li><b>Uncertainty & Conflict Checks:</b> Stability under embedding perturbations, input quality warnings, and when explanations can mislead.</li>
+                        <li><b>Uncertainty & Conflict Checks:</b> Stability under feature-space perturbations, input quality warnings, and when explanations can mislead.</li>
                     </ul>
                 </div>
                 """,
@@ -720,7 +691,7 @@ if tab_key == "Triage Dashboard":
             aud_html = (
                 f"<b>Technical Rationale ({result['model_name']}):</b> {result['age']}y "
                 f"{'Male' if result['gender']=='M' else 'Female'} ({result['view_position']} view), "
-                f"context findings: <i>{f_list}</i>.<br>"
+                f"context findings: <i>{f_list}</i> · Urgent score threshold: {result.get('decision_threshold', 0.5):.2f}.<br>"
                 f"<b>{path_heading}:</b> <code>{escape(path_str)}</code>"
             )
 
@@ -838,9 +809,9 @@ elif tab_key == "Explainability & Report":
             if all(metric in scores for metric in ("Accuracy", "Precision", "Recall", "F1-score")):
                 rows.append({"Model": label, **{metric: f"{scores[metric]:.2%}" for metric in ("Accuracy", "Precision", "Recall", "F1-score")}})
         if rows:
-            st.markdown('<div class="section-label">Model Performance — Held-out Test Set</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-label">Model Performance — Fixed Test Set</div>', unsafe_allow_html=True)
             st.dataframe(rows, use_container_width=True, hide_index=True)
-            st.caption(f"Test images: {summary.get('test_sample_size', 'N/A')} · Precision, recall and F1 refer to Urgent Review. Proxy labels; academic prototype only.")
+            st.caption(f"Test images: {summary.get('test_sample_size', 'N/A')} · Precision, recall and F1 refer to Urgent Review. Previously evaluated test set for comparison. Proxy labels; academic prototype only.")
     result = st.session_state.analysis_result
     if result is None:
         st.info("Run an analysis in the **Triage Dashboard** tab first to populate the full explainability report.")
@@ -876,3 +847,4 @@ elif tab_key == "Explainability & Report":
                 hide_index=True,
             )
             st.markdown("</div>", unsafe_allow_html=True)
+
