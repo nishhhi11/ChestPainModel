@@ -1,12 +1,10 @@
 from ui.heatmap import image_to_base64
 
-TIER_ORDER = ["Normal", "Non-urgent", "Urgent", "Critical"]
+TIER_ORDER = ["Routine Review", "Urgent Review"]
 
 TIER_COLORS = {
-    "Normal": {"hex": "#3F6B57", "bg": "#F2F5F2"},
-    "Non-urgent": {"hex": "#9C7A2E", "bg": "#FBF9F2"},
-    "Urgent": {"hex": "#D97706", "bg": "#FFF8F1"},
-    "Critical": {"hex": "#C53030", "bg": "#FEF5F5"},
+    "Routine Review": {"hex": "#3F6B57", "bg": "#F2F5F2"},
+    "Urgent Review": {"hex": "#D97706", "bg": "#FFF8F1"},
 }
 
 
@@ -41,7 +39,7 @@ def render_hero_xray_html(image=None):
 
 def render_tier_header_html(urgency):
     if urgency not in TIER_ORDER:
-        segs = "".join('<div class="tier-seg" style="background:#D8DFD9;"></div>' for _ in range(4))
+        segs = "".join('<div class="tier-seg" style="background:#D8DFD9;"></div>' for _ in range(len(TIER_ORDER)))
         label = urgency or "Awaiting X-ray"
         return (
             '<div class="tier-header">'
@@ -69,7 +67,7 @@ def render_hero_metric_html(
     confidence_label="Leaf Purity",
     sample_note=None,
 ):
-    tc = TIER_COLORS.get(urgency, TIER_COLORS["Non-urgent"])
+    tc = TIER_COLORS.get(urgency, TIER_COLORS["Routine Review"])
     note_text = sample_note if sample_note is not None else f"n = {n_samples} training cases"
     return (
         f'<div class="glass-card" style="border-left:3px solid {tc["hex"]};">'
@@ -99,11 +97,11 @@ def render_factor_tile_html(item, max_abs):
         status_color = "#4E5D55"
         marker_pct = 50.0
     elif score > 0:
-        status = "Toward Urgent"
+        status = "Toward Urgent Review"
         status_color = "#3F6B57"
         marker_pct = 50.0 + min((score / max_abs) * 44.0, 44.0)
     else:
-        status = "Away from Urgent"
+        status = "Away from Urgent Review"
         status_color = "#4E5D55"
         marker_pct = 50.0 - min((abs(score) / max_abs) * 44.0, 44.0)
 
@@ -130,19 +128,19 @@ def render_uncertainty_card_html(
     if quality_warnings:
         conf_label = "Input Quality Flagged — Human Review Required"
     elif confidence >= 0.85 and (not is_tree or n_samples >= 30):
-        conf_label = "Moderate-to-High Reliability"
+        conf_label = "Higher Model Score — Not Clinical Reliability"
     elif confidence >= 0.65:
         conf_label = "Moderate Uncertainty"
     else:
         conf_label = "Low Confidence — Second Read Advised"
 
     metric_desc = (
-        f"Leaf purity {confidence * 100:.1f}% (n similar training cases = {n_samples})"
+        f"Leaf purity {confidence * 100:.1f}% (n training cases in leaf = {n_samples})"
         if is_tree
-        else f"Ensemble vote fraction {confidence * 100:.1f}% ({n_samples} trees)"
+        else f"Model probability {confidence * 100:.1f}% ({n_samples} trees)"
     )
     stability_line = (
-        f" · Explanation stability: {stability_score * 100:.0f}%"
+        f" · Feature-space stability: {stability_score * 100:.0f}%"
         if stability_score is not None
         else ""
     )
@@ -157,14 +155,14 @@ def render_uncertainty_card_html(
     caveat_text = (
         "Decision-tree leaf probabilities are uncalibrated and can be overconfident when a leaf has few samples or relies on proxy labels."
         if is_tree
-        else "Random Forest vote fractions reflect ensemble agreement over proxy labels and are not calibrated clinical probabilities."
+        else "Random Forest probabilities average tree probabilities over proxy labels and are not calibrated clinical probabilities."
     )
 
     marker_pct = min(max(confidence * 100, 6), 94)
     return (
         '<div class="glass-card">'
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">'
-        '<div class="section-label" style="margin:0;">Uncertainty & Calibration</div>'
+        '<div class="section-label" style="margin:0;">Uncertainty</div>'
         f'<span style="font-size:0.8rem;font-weight:700;color:#1F2A24;">{conf_label}</span>'
         '</div>'
         f'<div style="font-size:0.86rem;font-weight:600;color:#1F2A24;margin-top:6px;">{metric_desc}{stability_line}</div>'
@@ -172,7 +170,7 @@ def render_uncertainty_card_html(
         f'<div class="scale-marker" style="left:{marker_pct:.1f}%;"></div>'
         '</div>'
         '<div style="display:flex;justify-content:space-between;font-size:0.72rem;color:#4E5D55;margin-top:5px;">'
-        '<span>High Uncertainty</span><span>Decision Boundary</span><span>Higher Consistency</span>'
+        '<span>Lower Score</span><span>Decision Boundary</span><span>Higher Model Score</span>'
         '</div>'
         f'{quality_html}'
         f'<div style="font-size:0.79rem;color:#4E5D55;margin-top:8px;"><b>Caveat:</b> {caveat_text}</div>'
