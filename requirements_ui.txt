@@ -4,3 +4,5 @@ Pillow
 joblib
 scikit-learn
 scipy
+opencv-python-headless
+opencv-python-headless
