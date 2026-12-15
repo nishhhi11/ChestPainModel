@@ -3,6 +3,7 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
+import cv2
 import joblib
 import numpy as np
 import streamlit as st
@@ -285,6 +286,24 @@ def check_image_quality(image: Image.Image) -> list[str]:
     return warnings
 
 
+def compute_hog_features(gray_img: np.ndarray, cells: int = 4, bins: int = 9) -> np.ndarray:
+    """Compute 4x4 cell, 9-bin gradient orientation histogram matching training."""
+    gx = cv2.Sobel(gray_img, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_img, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    ang = np.rad2deg(np.arctan2(gy, gx)) % 180.0
+    h, w = gray_img.shape
+    ch, cw = h // cells, w // cells
+    feats = []
+    for r in range(cells):
+        for c in range(cells):
+            m_cell = mag[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
+            a_cell = ang[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
+            hist, _ = np.histogram(a_cell, bins=bins, range=(0.0, 180.0), weights=m_cell)
+            feats.append(hist / (np.linalg.norm(hist) + 1e-6))
+    return np.concatenate(feats).astype(np.float32)
+
+
 def build_input(
     image: Image.Image,
     patient_age: float,
@@ -296,7 +315,16 @@ def build_input(
     medians: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build exact feature vector aligned with the loaded model's feature_names."""
-    gray_16 = np.asarray(image.convert("L").resize((16, 16)), dtype=np.float32) / 255.0
+    has_hog = any(n.startswith("HOG_") for n in names)
+    raw_gray = np.asarray(image.convert("L"), dtype=np.uint8)
+    if has_hog:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(cv2.resize(raw_gray, (128, 128), interpolation=cv2.INTER_AREA))
+        gray_16 = cv2.resize(enhanced, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    else:
+        enhanced = None
+        gray_16 = cv2.resize(raw_gray, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+
     dx = np.abs(np.diff(gray_16, axis=1)).mean()
     dy = np.abs(np.diff(gray_16, axis=0)).mean()
 
@@ -319,6 +347,10 @@ def build_input(
 
     for index, pixel in enumerate(gray_16.flatten()):
         values[f"Pixel_{index}"] = float(pixel)
+
+    if has_hog and enhanced is not None:
+        for index, hval in enumerate(compute_hog_features(enhanced)):
+            values[f"HOG_{index}"] = float(hval)
 
     row = []
     for idx, name in enumerate(names):
@@ -471,7 +503,7 @@ def explain_case(model, input_values, feature_names, urgency_classes, predicted_
 
 def compute_local_stability(model, input_values, feature_names, urgency_classes, predicted_urgency, medians, base_factors):
     """Measure top-3 factor Jaccard stability under tiny clinically insignificant pixel noise (sigma=0.01)."""
-    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith("Pixel_")]
+    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith("Pixel_") or name.startswith("HOG_")]
     if not pixel_indices or not base_factors:
         return None
     rng = np.random.default_rng(42)
