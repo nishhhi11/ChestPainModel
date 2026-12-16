@@ -1,4 +1,11 @@
-from ui.heatmap import image_to_base64
+import base64
+from io import BytesIO
+
+
+def image_to_base64(image):
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 TIER_ORDER = ["Routine Review", "Urgent Review"]
 

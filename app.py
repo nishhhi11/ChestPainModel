@@ -22,7 +22,6 @@ from ui.components import (
     render_topbar_html,
     render_uncertainty_card_html,
 )
-from ui.heatmap import build_attention_overlay
 from ui.styles import APP_CSS
 
 st.set_page_config(
@@ -191,7 +190,6 @@ def analyze_decision_path(model, input_values, feature_names, urgency_classes, p
     urgent_indices = [i for i, c in enumerate(urgency_classes) if str(c) in {"Urgent Review"}]
     path_steps = []
     leaf_samples = 1
-    pixel_scores = {}
 
     if hasattr(model, "tree_") and hasattr(model, "decision_path"):
         tree = model.tree_
@@ -223,8 +221,6 @@ def analyze_decision_path(model, input_values, feature_names, urgency_classes, p
                 delta = float(model.feature_importances_[feat_idx]) if hasattr(model, "feature_importances_") else 0.0
 
             contributions[fname] = contributions.get(fname, 0.0) + delta
-            if fname.startswith("Pixel_"):
-                pixel_scores[fname] = contributions[fname]
 
         if contributions:
             sorted_items = sorted(contributions.items(), key=lambda kv: abs(kv[1]), reverse=True)[:6]
@@ -232,9 +228,9 @@ def analyze_decision_path(model, input_values, feature_names, urgency_classes, p
                 {"feature": k.replace("_", " "), "raw_name": k, "score": float(v)}
                 for k, v in sorted_items
             ]
-            return factors, path_steps, leaf_samples, pixel_scores
+            return factors, path_steps, leaf_samples
 
-    return [], path_steps, leaf_samples, pixel_scores
+    return [], path_steps, leaf_samples
 
 
 def analyze_posthoc_local(model, input_values, feature_names, urgency_classes, medians):
@@ -257,18 +253,15 @@ def analyze_posthoc_local(model, input_values, feature_names, urgency_classes, m
     p_high_pert = np.sum(raw_probs[:, urgent_cols], axis=1) if urgent_cols else np.zeros(n_feats)
 
     all_contribs = []
-    pixel_scores = {}
     for idx, fname in enumerate(feature_names):
         delta = float(p_high_orig - p_high_pert[idx])
-        if fname.startswith("Pixel_") and abs(delta) > 0:
-            pixel_scores[fname] = delta
         all_contribs.append({"feature": fname.replace("_", " "), "raw_name": fname, "score": delta})
 
     all_contribs.sort(key=lambda item: abs(item["score"]), reverse=True)
     top_factors = [c for c in all_contribs if abs(c["score"]) > 1e-6][:6] or all_contribs[:6]
     steps = [f"{f['feature']} ({f['score']:+.3f} ΔP(urgent))" for f in top_factors[:4]]
     n_trees = int(getattr(model, "n_estimators", 1))
-    return top_factors, steps, n_trees, pixel_scores
+    return top_factors, steps, n_trees
 
 
 def explain_case(model, input_values, feature_names, urgency_classes, predicted_urgency, medians):
@@ -280,15 +273,15 @@ def explain_case(model, input_values, feature_names, urgency_classes, predicted_
 
 
 def compute_local_stability(model, input_values, feature_names, urgency_classes, predicted_urgency, medians, base_factors):
-    pixel_indices = [i for i, name in enumerate(feature_names) if name.startswith(("Pixel_", "CNN_")) or name in SCORE_NAMES]
-    if not pixel_indices or not base_factors:
+    feature_indices = [i for i, name in enumerate(feature_names) if name.startswith("CNN_") or name in SCORE_NAMES]
+    if not feature_indices or not base_factors:
         return None
     rng = np.random.default_rng(42)
     noisy = input_values.copy()
-    noisy[0, pixel_indices] += rng.normal(0.0, 0.01, size=len(pixel_indices)).astype(np.float32)
+    noisy[0, feature_indices] += rng.normal(0.0, 0.01, size=len(feature_indices)).astype(np.float32)
     score_indices = [i for i, name in enumerate(feature_names) if name in SCORE_NAMES]
     noisy[0, score_indices] = np.clip(noisy[0, score_indices], 0, 1)
-    noisy_factors, _, _, _ = explain_case(model, noisy, feature_names, urgency_classes, predicted_urgency, medians)
+    noisy_factors, _, _ = explain_case(model, noisy, feature_names, urgency_classes, predicted_urgency, medians)
     set_a = {f["raw_name"] for f in base_factors[:3]}
     set_b = {f["raw_name"] for f in noisy_factors[:3]}
     return float(len(set_a & set_b) / max(len(set_a | set_b), 1))
@@ -372,7 +365,6 @@ for key, default in {
     "analysis_result": None,
     "active_tab": "Triage Dashboard",
     "audience": "Clinician",
-    "show_overlay": True,
     "toast_dismissed": False,
     "audit_log": [],
     "uploaded_image": None,
@@ -512,32 +504,7 @@ if tab_key == "Triage Dashboard":
         active_mapping = active_entry["urgency_mapping"] if active_entry else DEFAULT_URGENCY_MAPPING
 
         if current_img is not None:
-            preview_model_obj = (
-                result["model_obj"]
-                if (result and "model_obj" in result)
-                else (active_entry["model"] if active_entry else None)
-            )
-            preview_feats = (
-                result["feature_names"]
-                if (result and "feature_names" in result)
-                else active_feature_names
-            )
-            local_pix = result.get("pixel_scores") if result else None
-            has_pixel_features = any(n.startswith("Pixel_") for n in preview_feats)
-            if has_pixel_features and preview_model_obj is not None and st.session_state.show_overlay:
-                display_img = build_attention_overlay(
-                    current_img,
-                    preview_model_obj,
-                    preview_feats,
-                    st.session_state.input_values if (result and len(preview_feats) == len(active_feature_names)) else None,
-                    local_pixel_scores=local_pix,
-                )
-            else:
-                display_img = current_img
-
-            st.markdown(render_hero_xray_html(display_img), unsafe_allow_html=True)
-            if has_pixel_features:
-                st.toggle("Show attention overlay", key="show_overlay")
+            st.markdown(render_hero_xray_html(current_img), unsafe_allow_html=True)
         else:
             st.markdown(render_hero_xray_html(None), unsafe_allow_html=True)
 
@@ -606,7 +573,7 @@ if tab_key == "Triage Dashboard":
                     confidence = probs.get(urgency, 0.5)
                     is_tree = hasattr(active_model, "tree_") and hasattr(active_model, "decision_path")
 
-                    factors, path_steps, sample_stat, pixel_scores = explain_case(
+                    factors, path_steps, sample_stat = explain_case(
                         active_model, x_vec, active_feature_names, active_classes, urgency, active_medians
                     )
                     stability_score = compute_local_stability(
@@ -654,7 +621,6 @@ if tab_key == "Triage Dashboard":
                         "view_position": view_position,
                         "findings": list(selected_findings),
                         "factors": factors,
-                        "pixel_scores": pixel_scores,
                         "stability_score": stability_score,
                         "quality_warnings": q_warnings,
                         "disagreement_note": disagreement_note,

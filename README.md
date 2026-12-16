@@ -145,14 +145,11 @@ ChestPainModel/
 ├── ui/
 │   ├── __init__.py
 │   ├── components.py
-│   ├── heatmap.py
 │   └── styles.py
 ├── .gitignore
 ├── app.py
 ├── xray_features.py
-├── NIH_model_densenet.ipynb
-├── NIH_model_eda.ipynb
-├── NIH_model_final.ipynb
+├── NIH_model.ipynb
 ├── README.md
 └── requirements_ui.txt
 ```
