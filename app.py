@@ -179,6 +179,14 @@ def predict_tier_from_probs(probs: dict[str, float], threshold: float = 0.5) -> 
     return "Urgent Review" if probs["Urgent Review"] >= threshold else "Routine Review"
 
 
+def format_comparison(val: float, threshold: float) -> str:
+    direction = "<=" if val <= threshold else ">"
+    for decimals in (2, 4, 6):
+        if f"{val:.{decimals}f}" != f"{threshold:.{decimals}f}":
+            return f"{val:.{decimals}f} {direction} {threshold:.{decimals}f}"
+    return f"{val:.6g} {direction} {threshold:.6g}"
+
+
 def analyze_decision_path(model, input_values, feature_names, urgency_classes, predicted_urgency):
     urgent_indices = [i for i, c in enumerate(urgency_classes) if str(c) in {"Urgent Review"}]
     path_steps = []
@@ -203,8 +211,7 @@ def analyze_decision_path(model, input_values, feature_names, urgency_classes, p
             fname = feature_names[feat_idx]
             threshold = float(tree.threshold[curr_node])
             val = float(input_values[0, feat_idx])
-            direction = "<=" if val <= threshold else ">"
-            path_steps.append(f"{fname.replace('_', ' ')} ({val:.2f} {direction} {threshold:.2f})")
+            path_steps.append(f"{fname.replace('_', ' ')} ({format_comparison(val, threshold)})")
 
             if urgent_indices:
                 curr_vals = tree.value[curr_node][0]
@@ -364,6 +371,7 @@ def audit_log_to_csv(entries):
 for key, default in {
     "analysis_result": None,
     "active_tab": "Triage Dashboard",
+    "audience": "Clinician",
     "show_overlay": True,
     "toast_dismissed": False,
     "audit_log": [],
@@ -704,22 +712,83 @@ if tab_key == "Triage Dashboard":
                 unsafe_allow_html=True,
             )
 
-            f_list = ", ".join(f.replace("_", " ") for f in result["findings"]) or "None noted"
-            path_str = " → ".join(result["path_steps"]) if result["path_steps"] else "No split conditions"
-            path_heading = (
-                f"Decision Path ({result['n_samples']} leaf samples)"
-                if result["is_tree"]
-                else f"Top Post-Hoc Local Perturbations ({result['n_samples']} trees)"
-            )
-            aud_html = (
-                f"<b>Technical Rationale ({result['model_name']}):</b> {result['age']}y "
-                f"{'Male' if result['gender']=='M' else 'Female'} ({result['view_position']} view), "
-                f"context findings: <i>{f_list}</i> · Urgent score threshold: {result.get('decision_threshold', 0.5):.2f}.<br>"
-                f"<b>{path_heading}:</b> <code>{escape(path_str)}</code>"
+            audience = st.radio(
+                "Explanation Audience",
+                ["Clinician", "Patient", "Regulator"],
+                horizontal=True,
+                key="audience",
             )
 
+            if audience == "Clinician":
+                f_list = ", ".join(f.replace("_", " ") for f in result["findings"]) or "None noted"
+                path_str = " → ".join(result["path_steps"]) if result["path_steps"] else "No split conditions"
+                path_heading = (
+                    f"Decision Path ({result['n_samples']} leaf samples)"
+                    if result["is_tree"]
+                    else f"Top Post-Hoc Local Perturbations ({result['n_samples']} trees)"
+                )
+                aud_html = (
+                    f"<b>Technical Rationale ({result['model_name']}):</b> {result['age']}y "
+                    f"{'Male' if result['gender']=='M' else 'Female'} ({result['view_position']} view), "
+                    f"context findings: <i>{f_list}</i> · Urgent score threshold: {result.get('decision_threshold', 0.5):.2f}.<br>"
+                    f"<b>{path_heading}:</b> <code>{escape(path_str)}</code>"
+                )
+            elif audience == "Patient":
+                if urgency == "Urgent Review":
+                    patient_msg = (
+                        "This prototype flagged your chest X-ray for <b>Urgent Review</b>, meaning a doctor should "
+                        "take a closer look sooner than a standard wait."
+                    )
+                else:
+                    patient_msg = (
+                        "This prototype placed your chest X-ray in <b>Routine Review</b>, meaning it did not flag "
+                        "patterns for an expedited review. This does <b>not</b> confirm that your scan is normal or that you are healthy."
+                    )
+                aud_html = (
+                    f"{patient_msg}<br><br>"
+                    "<b>Important:</b> This result is not a medical diagnosis. Your doctor will review your X-ray "
+                    "alongside your symptoms and medical history to make the final care decision."
+                )
+            else:
+                eval_sum = (active_entry or {}).get("eval_summary") or {}
+                eval_key = "decision_tree_validation" if result["is_tree"] else "random_forest_validation"
+                m_vals = eval_sum.get(eval_key, {})
+                if m_vals:
+                    metrics_str = (
+                        f"Accuracy {m_vals.get('Accuracy', 0.0) * 100:.2f}%, "
+                        f"Precision {m_vals.get('Precision', 0.0) * 100:.2f}%, "
+                        f"Recall {m_vals.get('Recall', 0.0) * 100:.2f}%, "
+                        f"F1-score {m_vals.get('F1-score', 0.0) * 100:.2f}%"
+                    )
+                else:
+                    metrics_str = "Saved evaluation metrics unavailable"
+                val_n = eval_sum.get("val_sample_size", "N/A")
+                train_n = eval_sum.get("train_sample_size", "N/A")
+                exp_method = (
+                    "Inherently interpretable rule path"
+                    if result["is_tree"]
+                    else "Post-hoc local baseline perturbation"
+                )
+                stab_str = (
+                    f"{result['stability_score'] * 100:.0f}%"
+                    if result.get("stability_score") is not None
+                    else "N/A"
+                )
+                n_audit = len(st.session_state.audit_log)
+                n_overrides = sum(1 for x in st.session_state.audit_log if x["clinician_action"] == "Override")
+                aud_html = (
+                    f"<b>Model & Governance:</b> Classifier <code>{result['model_name']}</code> | "
+                    f"Dataset: NIH ChestX-ray14 (train n={train_n}, validation n={val_n}) | "
+                    f"Features: {len(result['feature_names'])} | Threshold: {result.get('decision_threshold', 0.5):.2f} | "
+                    f"Explanation: {exp_method}.<br>"
+                    f"<b>Saved Validation Metrics ({eval_key.replace('_', ' ')}):</b> {metrics_str}.<br>"
+                    f"<b>Stability & Audit:</b> Local stability {stab_str} | Session log: {n_audit} action(s), {n_overrides} override(s).<br>"
+                    f"<b>Limitations:</b> Trained on rule-derived proxy urgency labels (not clinical urgency). "
+                    f"Academic prototype only — not clinically validated."
+                )
+
             st.markdown(
-                f'<div class="glass-card" style="padding:14px 16px;"><div class="section-label">Clinician Explanation</div>'
+                f'<div class="glass-card" style="padding:14px 16px;"><div class="section-label">{audience} Explanation</div>'
                 f'<div style="font-size:0.85rem;color:#1F2A24;line-height:1.5;">{aud_html}</div></div>',
                 unsafe_allow_html=True,
             )
