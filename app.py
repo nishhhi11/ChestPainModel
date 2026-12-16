@@ -321,7 +321,7 @@ def detect_misleading_conflicts(
 
     if is_tree and confidence >= 0.99 and n_samples < 40:
         conflicts.append(
-            f"<b>Small-leaf overconfidence:</b> Leaf purity is {confidence * 100:.0f}% based on only {n_samples} training cases."
+            f"<b>Small-leaf overconfidence:</b> Leaf class score is {confidence * 100:.0f}% based on only {n_samples} training cases."
         )
 
     if stability_score is not None and stability_score < 0.67:
@@ -676,7 +676,7 @@ if tab_key == "Triage Dashboard":
                         Upload a chest radiograph on the left, verify metadata, and click <b>Analyse Case</b> to inspect:
                     </p>
                     <ul style="font-size:0.85rem;color:#4E5D55;margin:0;padding-left:18px;line-height:1.6;">
-                        <li><b>Urgency Tier & Confidence:</b> Proxy urgency tier with leaf purity or ensemble probability.</li>
+                        <li><b>Urgency Tier & Confidence:</b> Proxy urgency tier with class-weighted leaf score or ensemble model score.</li>
                         <li><b>Model Comparison:</b> Switch between Decision Tree (rule path) and Random Forest (post-hoc local explanation).</li>
                         <li><b>Clinician Explanation:</b> Decision path or local perturbation rationale with patient context.</li>
                         <li><b>Uncertainty & Conflict Checks:</b> Stability under feature-space perturbations, input quality warnings, and when explanations can mislead.</li>

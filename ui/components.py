@@ -64,7 +64,7 @@ def render_hero_metric_html(
     confidence,
     n_samples,
     insight_line,
-    confidence_label="Leaf Purity",
+    confidence_label="Leaf Class Score",
     sample_note=None,
 ):
     tc = TIER_COLORS.get(urgency, TIER_COLORS["Routine Review"])
@@ -135,7 +135,7 @@ def render_uncertainty_card_html(
         conf_label = "Low Confidence — Second Read Advised"
 
     metric_desc = (
-        f"Leaf purity {confidence * 100:.1f}% (n training cases in leaf = {n_samples})"
+        f"Leaf class score {confidence * 100:.1f}% (n training cases in leaf = {n_samples})"
         if is_tree
         else f"Model probability {confidence * 100:.1f}% ({n_samples} trees)"
     )
@@ -153,7 +153,7 @@ def render_uncertainty_card_html(
         )
 
     caveat_text = (
-        "Decision-tree leaf probabilities are uncalibrated and can be overconfident when a leaf has few samples or relies on proxy labels."
+        "Class-weighted decision-tree leaf scores are uncalibrated and can be overconfident when a leaf has few samples or relies on proxy labels."
         if is_tree
         else "Random Forest probabilities average tree probabilities over proxy labels and are not calibrated clinical probabilities."
     )
