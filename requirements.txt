@@ -1,8 +1,8 @@
 streamlit
-numpy
+numpy==2.4.6
 Pillow
-joblib
-scikit-learn
+joblib==1.6.0
+scikit-learn==1.9.1
 torch
 torchvision
 torchxrayvision
