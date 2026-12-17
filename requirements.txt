@@ -1,0 +1,8 @@
+streamlit
+numpy
+Pillow
+joblib
+scikit-learn
+torch
+torchvision
+torchxrayvision
